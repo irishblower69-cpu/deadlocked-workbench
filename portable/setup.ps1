@@ -196,7 +196,7 @@ if (-not $NoShortcut) {
 }
 
 Write-Host ''
-Write-Host 'Checking ...'
+Write-Host 'Checking ... (the first time this takes a few minutes)'
 $vpy = Join-Path $port 'venv\Scripts\python.exe'
 $bad = 0
 function Test-Step([string]$what, [scriptblock]$do) {
