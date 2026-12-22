@@ -18,6 +18,8 @@ import sys
 import zipfile
 from pathlib import Path
 
+from places import home_of
+
 URL = "https://git.openrac.dev/OpenRAC/rac4-decomp.git"
 TOPS = ("src", "nonmatching", "include", "config", "tools")
 SKIP = ("tools/ext/",)
@@ -29,8 +31,7 @@ def settings_repo():
         p = Path(os.environ["APPDATA"]) / "rac4-workbench" / "settings.json"
         return json.loads(p.read_text("utf-8-sig"))["repo"]
     except (KeyError, OSError, ValueError):
-        beside = Path(__file__).resolve().parent.parent / "ratchet-deadlock-port"
-        return str(beside if beside.is_dir() else Path.home() / "Desktop" / "ratchet-deadlock-port")
+        return str(home_of("ratchet-deadlock-port") / "ratchet-deadlock-port")
 
 
 def git(clone, *args, data=None):
@@ -146,11 +147,11 @@ def progress(port, *args):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--repo", default=settings_repo(), help="the port folder (default: the one set in the Workbench)")
-    ap.add_argument("--clone", help="where OpenRAC's repo is kept (default: rac4-decomp-openrac beside the port folder)")
+    ap.add_argument("--clone", help="where OpenRAC's repo is kept (default: rac4-decomp-openrac beside the port folder or the Workbench)")
     ap.add_argument("--preview", action="store_true", help="change nothing in the port folder")
     a = ap.parse_args()
     port = Path(a.repo).resolve()
-    clone = Path(a.clone).resolve() if a.clone else port.parent / "rac4-decomp-openrac"
+    clone = Path(a.clone).resolve() if a.clone else home_of("rac4-decomp-openrac", [port.parent]) / "rac4-decomp-openrac"
     if not (port / "tools" / "progress.py").is_file() or not (port / MAPS[0]).is_file():
         sys.exit("%s does not look like the rac4 port folder." % port)
     if port == clone:

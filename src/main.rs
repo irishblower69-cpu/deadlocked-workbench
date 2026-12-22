@@ -1635,6 +1635,8 @@ impl App {
                 ui.label(*lic);
                 let present = if *name == "OpenRAC / rac4-decomp" {
                     true
+                } else if *name == "PS2Recomp" {
+                    settings::ps2recomp().is_some()
                 } else {
                     !recomp.as_os_str().is_empty() && recomp.join(name).exists()
                 };

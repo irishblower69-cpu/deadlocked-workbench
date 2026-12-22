@@ -6,7 +6,7 @@
 
 update-setup.py runs this with RAC4_PACK_WORKBENCH naming a clean copy of the commit for package 1.
 
-Needs 7-Zip. Everything is read from the folders beside this one; a package is written under
+Needs 7-Zip. Everything is read from the folders places.py finds; a package is written under
 another name first and takes its place only once it is complete and its files read back well.
 The runtime (8) and the Ghidra add-ons (9) come from this PC's own installs and are not made here.
 """
@@ -18,23 +18,26 @@ import subprocess
 import sys
 from pathlib import Path
 
+from places import home_of
+
 HERE = Path(__file__).resolve().parent
 BASE = HERE.parent
 PORT = "ratchet-deadlock-port"
 GHIDRA = "ghidra_12.1.2_PUBLIC"
 HOME = Path.home()
+PORT_IN, GHIDRA_IN, CLONE_IN = (home_of(n) for n in (PORT, GHIDRA, "rac4-decomp-openrac"))
 # number: (name, folder to start in, what to pack, compression, what to leave out)
 PACKAGES = {
     1: ("1-workbench", BASE, ["rac4-workbench", "rac4-mcp"], 5,
         ["rac4-workbench/target", "rac4-workbench/runtime", "rac4-workbench/bin/*.previous*"]),
     # NUL is a reserved name: Windows cannot unpack a file called that
-    2: ("2-port", BASE, [PORT], 1, [f"{PORT}/{x}" for x in ("NUL", "asm", "build", "baserom", "rac4-workbench-main/target")]),
-    3: ("3-port-asm", BASE, [f"{PORT}/asm"], 1, []),
-    # build/tmp is the compilers' scratch space; tools/cc.sh makes it again
-    4: ("4-port-build", BASE, [f"{PORT}/build"], 1, [f"{PORT}/build/tmp", f"{PORT}/build/backup-*", f"{PORT}/build/openrac-backups"]),
-    5: ("5-port-game", BASE, [f"{PORT}/baserom"], 0, []),
-    6: ("6-openrac-clone", BASE, ["rac4-decomp-openrac"], 1, []),
-    7: ("7-ghidra", BASE, [GHIDRA], 1, [f"{GHIDRA}/*.lnk"]),
+    2: ("2-port", PORT_IN, [PORT], 1, [f"{PORT}/{x}" for x in ("NUL", "asm", "build", "baserom", "rac4-workbench-main/target")]),
+    3: ("3-port-asm", PORT_IN, [f"{PORT}/asm"], 1, []),
+    # build/tmp is the compilers' scratch space; tools/cc.sh makes it again. build/ps2recomp is 10 GB that PS2Recomp makes again
+    4: ("4-port-build", PORT_IN, [f"{PORT}/build"], 1, [f"{PORT}/build/tmp", f"{PORT}/build/ps2recomp", f"{PORT}/build/backup-*", f"{PORT}/build/openrac-backups"]),
+    5: ("5-port-game", PORT_IN, [f"{PORT}/baserom"], 0, []),
+    6: ("6-openrac-clone", CLONE_IN, ["rac4-decomp-openrac"], 1, []),
+    7: ("7-ghidra", GHIDRA_IN, [GHIDRA], 1, [f"{GHIDRA}/*.lnk"]),
     10: ("10-ghidra-tables", HOME, ["rac4_iso/func_inventory"], 5, []),
 }
 USUAL = [1, 2, 4, 7, 10]

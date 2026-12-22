@@ -74,6 +74,18 @@ folder, python and Git Bash paths, your owner name, version (us/pal), JOBS,
 wave budget/claim/count, size limits, and the overlays folder. The repo's own
 `venv` python is picked automatically when it exists.
 
+A new install starts with these tool switches on: `--diff` and `--no-budget` for
+`try_func.py`, the solver with drafts and the model loaded in Strata (without one it
+uses only its rules), and `wave.py` with 48 functions per wave and 12 runs each. Settings you already
+have are kept.
+
+The Workbench can sit in a folder of its own: it looks for the port, Ghidra,
+PS2Recomp and the OpenRAC copy beside it, one folder up, and on the Desktop
+(`places.py`, and `places()` in `src/settings.rs`).
+
+`rac4-mcp/` holds the source of the small MCP server that lets Hermes and other
+agents read the port; its README says how to build it.
+
 Every command the tool runs gets `WINEDEBUG=-all`, `JOBS`, and `RAC_VERSION`
 set, plus anything you put in the extra-env box.
 

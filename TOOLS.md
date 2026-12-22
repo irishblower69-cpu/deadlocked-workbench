@@ -361,6 +361,8 @@ tooling, grouped by role:
   functions, decodes R5900 asm, drives the matching loop.
 - **`install_decomp_agent.py`** — bootstraps the RAC4 decomp agent: checks
   tools, sets the repo-local git author.
+- **`rac4-mcp/`** (in the Workbench folder) — a small C MCP server that only reads
+  the repo: match progress, function search, retail bytes.
 - **`rac4_mcp_server.py`** — Strata AI MCP server for rac4-decomp: exposes the
   decomp agent tools over MCP.
 

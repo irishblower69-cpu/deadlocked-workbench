@@ -40,7 +40,7 @@ pub const TOOLS: &[Tool] = &[
         help: "compile one candidate in build/try/<func>/ and compare it with retail",
         opts: &[
             ToolOpt { id: "diff", label: "--diff", kind: OptKind::Flag("--diff"), help: "compare the candidate against the retail assembly", default_on: true, default_value: "" },
-            ToolOpt { id: "nobudget", label: "--no-budget", kind: OptKind::Flag("--no-budget"), help: "ignore the wave budget for this run", default_on: false, default_value: "" },
+            ToolOpt { id: "nobudget", label: "--no-budget", kind: OptKind::Flag("--no-budget"), help: "ignore the wave budget for this run", default_on: true, default_value: "" },
             ToolOpt { id: "arm", label: "arm name", kind: OptKind::Text("work dir suffix"), help: "pass --arm=NAME to build in a separate arm folder", default_on: false, default_value: "" },
         ],
     },
@@ -49,7 +49,7 @@ pub const TOOLS: &[Tool] = &[
         name: "try_func.py --solve",
         help: "search for a match by itself: compiler rules first, then a local model (Guides: diff-guided solver)",
         opts: &[
-            ToolOpt { id: "llm", label: "use the model", kind: OptKind::Flag("--llm"), help: "after the rules, show the diff to a local model", default_on: false, default_value: "" },
+            ToolOpt { id: "llm", label: "use the model", kind: OptKind::Flag("--llm"), help: "after the rules, show the diff to a local model", default_on: true, default_value: "" },
             ToolOpt { id: "endpoint", label: "model at", kind: OptKind::Text("strata, or a /v1/chat/completions address"), help: "strata = the model loaded in Strata on this PC", default_on: false, default_value: "strata" },
             ToolOpt { id: "think", label: "--llm-think", kind: OptKind::Flag("--llm-think"), help: "let the model reason first (much slower)", default_on: false, default_value: "" },
             ToolOpt { id: "drafts", label: "--drafts", kind: OptKind::Flag("--drafts"), help: "a batch also takes functions with no C yet, from an m2c draft", default_on: true, default_value: "" },
@@ -67,8 +67,8 @@ pub const TOOLS: &[Tool] = &[
             ToolOpt { id: "queue", label: "--queue", kind: OptKind::Flag("--queue"), help: "plan a queue wave (many workers share it)", default_on: true, default_value: "" },
             ToolOpt { id: "main", label: "--main", kind: OptKind::Flag("--main"), help: "plan from the main program only", default_on: false, default_value: "" },
             ToolOpt { id: "near", label: "--near", kind: OptKind::Flag("--near"), help: "include near-miss functions", default_on: false, default_value: "" },
-            ToolOpt { id: "count", label: "count", kind: OptKind::Value("functions per wave"), help: "--count N", default_on: false, default_value: "24" },
-            ToolOpt { id: "budget", label: "budget", kind: OptKind::Value("runs per function"), help: "--budget N", default_on: false, default_value: "6" },
+            ToolOpt { id: "count", label: "count", kind: OptKind::Value("functions per wave"), help: "--count N", default_on: true, default_value: "48" },
+            ToolOpt { id: "budget", label: "budget", kind: OptKind::Value("runs per function"), help: "--budget N", default_on: true, default_value: "12" },
         ],
     },
     Tool {

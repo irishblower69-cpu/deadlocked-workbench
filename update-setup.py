@@ -8,7 +8,7 @@
     python update-setup.py --check            # change nothing; exit 1 if a copy is out of date
 
 The Workbench and the setup files come from the commit, never from files not committed yet. The
-other packages (the port, Ghidra) are read from the folders beside this one. The result goes to the
+other packages (the port, Ghidra) are read from the folders places.py finds. The result goes to the
 shared folder and, without the packages, to the clone of rac4-workbench-setup beside this folder.
 CHANGES.md there lists what each update added, changed and removed. Commits and pushes nothing.
 """
@@ -25,6 +25,8 @@ import tempfile
 import zipfile
 import zlib
 from pathlib import Path
+
+from places import home_of
 
 HERE = Path(__file__).resolve().parent
 BASE = HERE.parent
@@ -142,10 +144,10 @@ def stale(commit, shared, repo):
     inside = {n.removeprefix("rac4-workbench/"): c for n, c in packed(one).items()
               if n.startswith("rac4-workbench/") and not n.startswith("rac4-workbench/.git/")}
     out += [f"{one}: {f}" for f in sorted(files.keys() | inside.keys()) if files.get(f) != inside.get(f)]
-    two, tools = shared / "packages/2-port.zip", BASE / "ratchet-deadlock-port"
+    two, port_in = shared / "packages/2-port.zip", home_of("ratchet-deadlock-port")
     inside = packed(two)
-    out += [f"{two}: {p.relative_to(BASE).as_posix()}" for p in sorted(tools.glob("tools/*.*"))
-            if p.suffix in (".py", ".sh") and inside.get(p.relative_to(BASE).as_posix()) != zlib.crc32(p.read_bytes())]
+    out += [f"{two}: {p.relative_to(port_in).as_posix()}" for p in sorted(port_in.glob("ratchet-deadlock-port/tools/*.*"))
+            if p.suffix in (".py", ".sh") and inside.get(p.relative_to(port_in).as_posix()) != zlib.crc32(p.read_bytes())]
     listed = dict(reversed(l.split(maxsplit=1)) for l in (shared / SUMS).read_text("utf-8-sig").splitlines() if l.strip())
     for name in ("1-workbench.zip", "2-port.zip"):
         with open(shared / "packages" / name, "rb") as f:
@@ -208,8 +210,8 @@ def main():
     ap.add_argument("--commit", default="HEAD")
     ap.add_argument("--packages", nargs="+", default=[], metavar="N", help="default: 1 2 4 7 10")
     ap.add_argument("--since", help="the commit the last setup was made from, when CHANGES.md does not say")
-    ap.add_argument("--shared", type=Path, default=BASE / "shared-drive-folder/workbench")
-    ap.add_argument("--setup-repo", type=Path, default=BASE / "rac4-workbench-setup", help="clone of the setup repository")
+    ap.add_argument("--shared", type=Path, default=home_of("shared-drive-folder/workbench") / "shared-drive-folder/workbench")
+    ap.add_argument("--setup-repo", type=Path, default=home_of("rac4-workbench-setup") / "rac4-workbench-setup", help="clone of the setup repository")
     a = ap.parse_args()
     if a.build:
         return print("Workbench:", build())

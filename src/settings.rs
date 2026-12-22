@@ -53,6 +53,13 @@ pub fn recompilers() -> Option<PathBuf> {
     places().into_iter().flat_map(|p| tails.clone().map(|t| p.join(t))).find(|p| p.is_dir())
 }
 
+/// PS2Recomp: among the recompilers, or beside the Workbench under the name GitHub's zip gives it.
+pub fn ps2recomp() -> Option<PathBuf> {
+    let names = ["PS2Recomp", "PS2Recomp-main"];
+    let roots = recompilers().into_iter().chain(places());
+    roots.flat_map(|p| names.map(|n| p.join(n))).find(|p| p.join("ps2xRecomp").is_dir())
+}
+
 /// Let everything the Workbench starts find the bundled Git, Java and Python, and point the
 /// project's venv at that Python. Paths are worked out at each start, so the folders can be moved.
 pub fn use_runtime(s: &Settings) {
