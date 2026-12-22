@@ -14,8 +14,18 @@ import os
 import re
 import struct
 
-REPO = os.path.join(os.path.expanduser("~"), "Desktop", "ratchet-deadlock-port")
-OUTPUT_DIR = os.path.join(os.path.expanduser("~"), "rac4_iso", "func_inventory", "ghidra_json")
+
+def workbench():
+    """The Workbench's settings: they hold where this PC keeps the project and the tables."""
+    try:
+        with open(os.path.join(os.environ["APPDATA"], "rac4-workbench", "settings.json"), encoding="utf-8-sig") as f:
+            return json.load(f)
+    except (KeyError, OSError, ValueError):
+        return {}
+
+
+REPO = workbench().get("repo") or os.path.join(os.path.expanduser("~"), "Desktop", "ratchet-deadlock-port")
+OUTPUT_DIR = os.path.join(workbench().get("sweep_dir") or os.path.join(os.path.expanduser("~"), "rac4_iso", "func_inventory"), "ghidra_json")
 
 # add/logic/load/store opcodes whose immediate can be the low half of an address (as tools/retail.py)
 LOW_HALF = {0x08, 0x09, 0x0C, 0x0D, 0x0A, 0x0B, 0x20, 0x21, 0x23, 0x24, 0x25, 0x28,

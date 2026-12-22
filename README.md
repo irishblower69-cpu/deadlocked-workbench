@@ -23,6 +23,17 @@ Or install shortcuts:
 powershell -ExecutionPolicy Bypass -File install.ps1
 ```
 
+## On another PC
+
+Nothing is tied to one PC or user name. The Workbench looks for `ratchet-deadlock-port`, Ghidra and the
+Ghidra tables beside its own folder first, then on the user's Desktop; uses the Python, Git and Java in
+`runtime` when that folder is there; and replaces saved paths that no longer exist. The project's venv is
+pointed at the bundled Python at start, so all the folders can be moved together. The one limit: the
+PS2 compilers do not run from a path with a space or an accented letter in it.
+
+`portable/` holds the setup for another PC. `make-packages.py <folder>/packages` writes the packages it
+installs (they hold game files, so they are not in this repository); put them beside `setup.ps1`.
+
 ## The side panel (Kirikae-style)
 
 The left panel is the control surface, borrowed from the Kirikae Debugger's
@@ -30,7 +41,8 @@ design (the toggle switches and layout only — none of its debug tooling):
 
 - **Game** — pick the folder that holds the Ratchet: Deadlocked binaries, press
   **⟳ Scan**, and choose one from the dropdown. It looks for the retail
-  `SCUS_974.65.elf/.iso` (and the PAL `SCES_532.85.*`), plus any built `.elf`.
+  `SCUS_974.65.elf/.iso` (and the PAL `SCES_532.85.*`), plus any other `.elf`/`.iso`,
+  in that folder and three levels of folders below it. Picking one also selects its disc.
   The selection is remembered.
 - **Tools** — every rac4 decomp tool as a switch: flip a tool **on/off**, set its
   flag/option switches (`--diff`, `--no-budget`, `--arm`, `--queue`, `--main`,

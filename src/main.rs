@@ -25,7 +25,151 @@ use repo::{FnRow, Report, Wave};
 use settings::Settings;
 use toolkit::{OptKind, Tool, ToolOpt};
 
-const AREAS: &[&str] = &["all", "core", "game", "net", "libgcc", "libm", "shared", "levels"];
+/// The job label of the bulk Ghidra analysis; poll() looks for it to recount.
+const BULK_GHIDRA: &str = "bulk Ghidra";
+/// The job label of the scan of every game file (ghidra/scan_all.py), which runs the bulk analysis too.
+const SCAN_ALL: &str = "scan all files";
+/// The job labels of tools/ghidra_bulk_prep.py.
+const SANITIZE: &str = "sanitize Ghidra C";
+const PROMOTE: &str = "promote";
+/// The job label of the check that brings the Progress tab up to date.
+const PROGRESS_CHECK: &str = "progress check";
+/// The job label of cross_match_cli.py.
+const CROSS_CHECK: &str = "cross-check";
+/// The job label of the check on its own.
+const CHECK_FOUND: &str = "check found functions";
+const CHECK_FOUND_PY: &str = include_str!("../ghidra/check_found.py");
+
+/// One program's line of check/programs.tsv.
+struct FoundProgram {
+    name: String,
+    ours: usize,
+    confirmed: usize,
+    size: usize,
+    missed: usize,
+    new: usize,
+    rejected: usize,
+    review: usize,
+}
+
+impl FoundProgram {
+    fn parse(line: &str) -> Option<Self> {
+        let mut f = line.split('\t');
+        let name = f.next()?.to_string();
+        let mut n = || f.next()?.parse().ok();
+        Some(Self { name, ours: n()?, confirmed: n()?, size: n()?, missed: n()?, new: n()?, rejected: n()?, review: n().unwrap_or(0) })
+    }
+}
+
+/// One line of check/found.tsv, ready to show.
+struct FoundRow {
+    state: String,
+    text: String,
+}
+
+impl FoundRow {
+    fn parse(line: &str) -> Option<Self> {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() < 5 {
+            return None;
+        }
+        let why = f.get(5).copied().unwrap_or("");
+        Some(Self { state: f[0].to_string(), text: format!("{:26} {}  {:>6} B  {:24} {}", f[1], f[2], f[3], f[4], why) })
+    }
+}
+
+/// Fill of a green or blue bar with text on it: light under dark text, dark under light text, so the
+/// text reads on the filled part and past its end.
+fn bar_fill(green: bool, dark: bool) -> egui::Color32 {
+    match (green, dark) {
+        (true, false) => egui::Color32::from_rgb(105, 210, 135),
+        (true, true) => egui::Color32::from_rgb(25, 110, 55),
+        (false, false) => egui::Color32::from_rgb(120, 170, 240),
+        (false, true) => egui::Color32::from_rgb(40, 85, 160),
+    }
+}
+
+/// Text on the progress bars of this part of the page in the page's strongest text colour.
+fn readable_bars(ui: &mut egui::Ui) {
+    let v = ui.visuals_mut();
+    v.selection.stroke.color = v.strong_text_color();
+}
+
+fn is_elf(p: &Path) -> bool {
+    let mut magic = [0u8; 4];
+    std::fs::File::open(p).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic)).is_ok() && &magic == b"\x7fELF"
+}
+
+/// A Deadlocked disc image, or one of its programs.
+fn is_game_file(p: &Path) -> bool {
+    let name = p.file_name().map(|n| n.to_string_lossy().to_uppercase()).unwrap_or_default();
+    let named = name.starts_with("SCUS_974.65") || name.starts_with("SCES_532.85");
+    name.ends_with(".ISO") || (name.ends_with(".ELF") || named) && is_elf(p)
+}
+
+/// The scripts of the bulk run: they import each other, so they go into the work folder together.
+const GHIDRA_SCRIPTS: [(&str, &str); 5] = [
+    ("scan_all.py", include_str!("../ghidra/scan_all.py")),
+    ("bulk_analyze.py", include_str!("../ghidra/bulk_analyze.py")),
+    ("bulk_decompile.py", include_str!("../ghidra/bulk_decompile.py")),
+    ("check_found.py", CHECK_FOUND_PY),
+    ("cross_match_cli.py", include_str!("../ghidra/cross_match_cli.py")),
+];
+
+fn write_ghidra_scripts(folder: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(folder)?;
+    GHIDRA_SCRIPTS.iter().try_for_each(|(name, text)| std::fs::write(folder.join(name), text))
+}
+
+/// What cross_match_cli.py wrote, ready to show.
+#[derive(Default)]
+struct CrossCheck {
+    when: String,
+    discs: Vec<String>,
+    rows: Vec<String>,
+}
+
+impl CrossCheck {
+    fn read(path: &Path) -> Self {
+        let when = std::fs::metadata(path).and_then(|m| m.modified()).map(|t| format!("{t:?}")).unwrap_or_default();
+        let Some(json) = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) else {
+            return Self { when, ..Self::default() };
+        };
+        let text = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
+        let mut discs = Vec::new();
+        for disc in ["US", "PAL", "BUILD"] {
+            let d = &json["discs"][disc];
+            if d.is_object() {
+                let mut line = format!("{disc}: {} of {} functions have their match in {}", d["matched"], d["functions"], text(&d["with"]));
+                if disc != "BUILD" {
+                    line += &format!("; sweep: {} found, {} new, {} to review, {} rejected", d["found"], d["new"], d["review"], d["rejected"]);
+                }
+                discs.push(line);
+            }
+        }
+        let mut rows = Vec::new();
+        for m in json["cross_matches"].as_array().into_iter().flatten() {
+            let mut line = format!("{:10}", if m["exact"] == true { "identical" } else { "same code" });
+            for x in m["matches"].as_array().into_iter().flatten() {
+                line += &format!("  {} {} {} {} B", text(&x["disc"]), text(&x["name"]), text(&x["addr"]).trim_start_matches("0x"), x["size"]);
+            }
+            rows.push(line);
+        }
+        rows.sort_by(|a, b| a[10..].cmp(&b[10..]));
+        Self { when, discs, rows }
+    }
+}
+
+/// Label of the "OpenRAC fetch" job (update-from-openrac.py).
+const OPENRAC_FETCH: &str = "OpenRAC fetch";
+
+/// update-from-openrac.py, in the folder above the exe's (bin, or target/release in a dev build).
+fn update_script() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    exe.ancestors().skip(1).take(4).map(|d| d.join("update-from-openrac.py")).find(|p| p.is_file())
+}
+
+const AREAS: &[&str] = &["all", "core", "game", "net", "libgcc", "libm", "frontbin", "shared", "levels"];
 const FILTERS: &[&str] = &[
     "all",
     "not matched",
@@ -34,8 +178,8 @@ const FILTERS: &[&str] = &[
     "bytes in try",
     "claimed",
     "near miss",
-    "other",
-    "none",
+    "asm",
+    "unmapped",
 ];
 const CC_KINDS: &[&str] = &[
     "all with C code",
@@ -75,6 +219,7 @@ enum Tab {
     CCode,
     Upstream,
     Levels,
+    Found,
     Try,
     Waves,
     Claims,
@@ -228,6 +373,25 @@ struct App {
     // bulk Ghidra analysis totals (func_inventory scan): functions found + ELFs done
     bulk_funcs: usize,
     bulk_elfs: usize,
+    bulk_ver: String,
+    bulk_at: std::time::Instant,
+    bulk_again: bool,
+    /// The last scan of all files: its summary, and functions and state by path.
+    scanned_note: String,
+    scanned: std::collections::HashMap<String, String>,
+    bulk_run_ver: String,
+    prog_note: String,
+    found: Vec<FoundProgram>,
+    found_both: Vec<(String, Vec<FoundProgram>)>,
+    /// functions of each disc with Ghidra's C, with C that breaks off, and all
+    ghidra_c: Vec<(String, [usize; 3])>,
+    cross: CrossCheck,
+    cross_filter: String,
+    found_rows: Vec<FoundRow>,
+    found_new: usize,
+    found_when: String,
+    found_show: String,
+    found_filter: String,
     // decomp agent tab: last tool output + struct/offset query
     agent_out: String,
     agent_query: String,
@@ -238,7 +402,9 @@ struct App {
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        cc.egui_ctx.set_theme(egui::Theme::Dark);
         let s = settings::load();
+        settings::use_runtime(&s);
         let mut app = App {
             checks: Vec::new(),
             saved: s.clone(),
@@ -267,9 +433,9 @@ impl App {
             s,
             f_text: String::new(),
             f_area: 0,
-            f_filter: 1,
+            f_filter: 0,
             f_min: "0".to_string(),
-            f_max: "400".to_string(),
+            f_max: String::new(),
             page: 0,
             selected: None,
             cc_text: String::new(),
@@ -320,6 +486,23 @@ impl App {
             ghidra_group: 0,
             bulk_funcs: 0,
             bulk_elfs: 0,
+            bulk_ver: String::new(),
+            bulk_at: std::time::Instant::now(),
+            bulk_again: false,
+            scanned_note: String::new(),
+            scanned: std::collections::HashMap::new(),
+            bulk_run_ver: String::new(),
+            prog_note: String::new(),
+            found: Vec::new(),
+            found_both: Vec::new(),
+            ghidra_c: Vec::new(),
+            cross: CrossCheck::default(),
+            cross_filter: String::new(),
+            found_rows: Vec::new(),
+            found_new: 0,
+            found_when: String::new(),
+            found_show: "new".to_string(),
+            found_filter: String::new(),
             agent_out: String::new(),
             agent_query: String::new(),
             cross_out: String::new(),
@@ -341,6 +524,7 @@ impl App {
         app.rescan();
         app.refresh();
         app.refresh_bulk();
+        app.scan_games();
         let _ = cc;
         app
     }
@@ -353,6 +537,11 @@ impl App {
             ("JOBS".to_string(), self.s.jobs.max(1).to_string()),
             ("RAC_VERSION".to_string(), self.s.version.clone()),
         ];
+        // the drafts tools read the US tables; pass on where this PC keeps them
+        let c = Path::new(self.s.sweep_dir.trim()).join("us").join("c");
+        if c.is_dir() {
+            e.push(("RAC4_GHIDRA_C".to_string(), c.display().to_string()));
+        }
         if !self.s.overlays.is_empty() {
             e.push(("OVERLAYS".to_string(), self.s.overlays.clone()));
         }
@@ -450,14 +639,17 @@ impl App {
     }
 
     fn refresh(&mut self) {
+        self.load_scanned();
         let root = settings::repo(&self.s);
         self.report = repo::parse_report(&root.join("progress").join("report.json"));
         self.pal = repo::parse_report(&root.join("progress").join("pal").join("report.json"));
+        self.lv_cache.clear();
         self.levels = compute_levels(&root, &self.s.sweep_dir, &self.s.version);
         self.waves = repo::waves(&root);
         self.claim_list = claims_of(&root);
         let total = self.pal.as_ref().map(|r| r.overall.total_functions).unwrap_or(0);
         self.pal_cov = Self::pal_tree_coverage(&root, total);
+        self.prog_note = std::fs::read_to_string(self.ghidra_workdir().join("progress_check.txt")).unwrap_or_default();
         if self.wave_name.is_empty() {
             self.wave_name = self.waves.first().map(|w| w.name.clone()).unwrap_or_default();
         }
@@ -474,7 +666,23 @@ impl App {
                 ctx.request_repaint_after(Duration::from_millis(400));
             }
         }
+        // a finished OpenRAC fetch changed the reports and the function list: show them at once
+        let bulk = self.active.iter().find(|r| r.label == BULK_GHIDRA || r.label == SCAN_ALL || r.label == CHECK_FOUND || r.label == CROSS_CHECK).map(|r| r.done.load(Ordering::SeqCst));
+        // recount while a bulk run writes tables, when it ends, and after a disc switch
+        if bulk == Some(true) || self.bulk_ver != self.s.version || (bulk.is_some() && self.bulk_at.elapsed().as_secs() >= 5) {
+            self.refresh_bulk();
+            self.load_scanned();
+        }
+        // and so did anything that counts progress or writes the match map
+        let updated = self.active.iter().any(|r| {
+            (r.label == OPENRAC_FETCH || r.label == PROMOTE || r.label.starts_with("progress") || r.label.starts_with("match_map")) && r.done.load(Ordering::SeqCst)
+        });
         self.active.retain(|r| !r.done.load(Ordering::SeqCst));
+        if updated {
+            self.refresh();
+            self.refresh_bulk();
+            self.rescan();
+        }
         if !self.active.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(300));
         }
@@ -516,8 +724,28 @@ impl App {
                         self.scan_games();
                     }
                 }
-                ui.label(RichText::new(format!("{} found", self.game_files.len())).weak());
+                ui.label(RichText::new(format!("{} found", self.game_files.len())).weak()).on_hover_text("ELFs and ISOs of the game in this folder and the folders below it");
             });
+            ui.horizontal(|ui| {
+                if let Some(i) = self.active.iter().position(|r| r.label == SCAN_ALL) {
+                    ui.spinner();
+                    ui.label(RichText::new("scanning all files; progress is on the Console tab").weak());
+                    if ui.button("stop").on_hover_text("finished files are kept; the next scan continues").clicked() {
+                        jobs::kill(&self.active[i]);
+                    }
+                } else {
+                    let ready = !self.active.iter().any(|r| r.label == BULK_GHIDRA);
+                    let tip = "find the functions of every file in the list with Ghidra: both discs and the boot programs. \
+                               Finished files are kept, so it can be stopped and continued; \"redo finished ones\" does all of them again";
+                    if ui.add_enabled(ready, egui::Button::new("Scan all with Ghidra")).on_hover_text(tip).clicked() {
+                        self.scan_all();
+                    }
+                    ui.checkbox(&mut self.bulk_again, "redo finished ones");
+                }
+            });
+            if !self.scanned_note.is_empty() {
+                ui.label(RichText::new(&self.scanned_note).small().weak());
+            }
             let current = if self.s.game_selected.is_empty() {
                 "(none)".to_string()
             } else {
@@ -537,8 +765,12 @@ impl App {
                 .show_ui(ui, |ui| {
                     for (name, p) in self.game_files.clone() {
                         let sel = self.s.game_selected == p.to_string_lossy();
-                        if ui.selectable_label(sel, name).on_hover_text(p.display().to_string()).clicked() {
-                            self.s.game_selected = p.to_string_lossy().into_owned();
+                        let label = match self.scanned.get(&*p.to_string_lossy()) {
+                            Some(what) => format!("{name}   {what}"),
+                            None => name,
+                        };
+                        if ui.selectable_label(sel, label).on_hover_text(p.display().to_string()).clicked() {
+                            self.select_game(&p);
                         }
                     }
                 });
@@ -556,13 +788,34 @@ impl App {
         egui::CollapsingHeader::new("Tools").default_open(true).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(format!(
-                    "Bulk Ghidra analysis: {} functions across {} ELF{}",
+                    "Bulk Ghidra analysis ({}): {} functions across {} ELF{}",
+                    self.s.version.to_uppercase(),
                     self.bulk_funcs,
                     self.bulk_elfs,
                     if self.bulk_elfs == 1 { "" } else { "s" }
                 )).strong());
-                if ui.small_button("rescan").on_hover_text("re-count the function inventory on disk").clicked() {
+                if ui.small_button("rescan").on_hover_text(format!("re-count the tables in {}", self.bulk_dir().display())).clicked() {
                     self.refresh_bulk();
+                    jobs::note(
+                        &self.log,
+                        format!("bulk Ghidra: {} functions across {} ELFs in {}", self.bulk_funcs, self.bulk_elfs, self.bulk_dir().display()),
+                    );
+                }
+            });
+            ui.horizontal(|ui| {
+                let run = self.active.iter().position(|r| r.label == BULK_GHIDRA || r.label == SCAN_ALL);
+                match run {
+                    Some(i) => {
+                        ui.spinner();
+                        ui.label(RichText::new(format!("analyzing {}, {}progress is on the Console tab", self.bulk_run_name(), self.bulk_done_text())).weak());
+                        if ui.button("stop").on_hover_text("finished programs are kept; the next run continues").clicked() {
+                            jobs::kill(&self.active[i]);
+                        }
+                    }
+                    None => {
+                        self.bulk_buttons(ui);
+                        ui.checkbox(&mut self.bulk_again, "redo finished ones");
+                    }
                 }
             });
             ui.label(RichText::new("the rac4 decomp tools: flip one on, set its flags, press ▶").weak());
@@ -695,21 +948,21 @@ impl App {
 
     // ---------------------------------------------------------------- ghidra
 
-    /// Scan the bulk Ghidra function inventory and total the functions found so
-    /// far across every ELF (func_inventory\functions_*.tsv, one row per function).
+    /// Where the bulk tables of the selected disc are.
+    fn bulk_dir(&self) -> PathBuf {
+        PathBuf::from(self.s.sweep_dir.trim()).join(&self.s.version)
+    }
+
+    /// Count the bulk tables of the selected disc: one functions_<program>.tsv
+    /// per ELF, one row per function (ghidra/bulk_analyze.py writes them).
     fn refresh_bulk(&mut self) {
-        let dir = PathBuf::from(r"C:\Users\irish\rac4_iso\func_inventory");
         let (mut funcs, mut elfs) = (0usize, 0usize);
-        if let Ok(rd) = std::fs::read_dir(&dir) {
+        if let Ok(rd) = std::fs::read_dir(self.bulk_dir()) {
             for entry in rd.flatten() {
-                let p = entry.path();
-                let name = p
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default();
+                let name = entry.file_name().to_string_lossy().to_string();
                 if name.starts_with("functions_") && name.ends_with(".tsv") {
                     elfs += 1;
-                    if let Ok(content) = std::fs::read_to_string(&p) {
+                    if let Ok(content) = std::fs::read_to_string(entry.path()) {
                         funcs += content.lines().filter(|l| !l.trim().is_empty()).count();
                     }
                 }
@@ -717,6 +970,262 @@ impl App {
         }
         self.bulk_funcs = funcs;
         self.bulk_elfs = elfs;
+        self.bulk_ver = self.s.version.clone();
+        self.bulk_at = std::time::Instant::now();
+        self.load_found();
+    }
+
+    /// Read what check_found.py wrote about the selected disc, when it changed.
+    fn load_found(&mut self) {
+        let tables = PathBuf::from(self.s.sweep_dir.trim());
+        self.found_both = ["us", "pal"]
+            .iter()
+            .map(|v| {
+                let text = std::fs::read_to_string(tables.join(v).join("check").join("programs.tsv")).unwrap_or_default();
+                (v.to_string(), text.lines().filter_map(FoundProgram::parse).collect())
+            })
+            .collect();
+        self.ghidra_c = ["us", "pal"]
+            .iter()
+            .filter_map(|v| {
+                let text = std::fs::read_to_string(tables.join(v).join("c").join("summary.txt")).ok()?;
+                let n: Vec<usize> = text.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+                Some((v.to_string(), n.try_into().ok()?))
+            })
+            .collect();
+        let cross = tables.join("cross_check.json");
+        let now = std::fs::metadata(&cross).and_then(|m| m.modified()).map(|t| format!("{t:?}")).unwrap_or_default();
+        if now != self.cross.when {
+            self.cross = CrossCheck::read(&cross);
+        }
+        let dir = self.bulk_dir().join("check");
+        let when = std::fs::metadata(dir.join("programs.tsv"))
+            .and_then(|m| m.modified())
+            .map(|m| format!("{} {:?}", self.s.version, m))
+            .unwrap_or_default();
+        if when == self.found_when {
+            return;
+        }
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+        self.found = read("programs.tsv").lines().filter_map(FoundProgram::parse).collect();
+        self.found_rows = read("found.tsv").lines().filter_map(FoundRow::parse).collect();
+        self.found_new = read("new_functions.tsv").lines().count();
+        self.found_when = when;
+    }
+
+    /// Compare the tables on disk with our catalogue again, without running Ghidra.
+    fn check_found(&mut self) {
+        let wd = self.ghidra_workdir();
+        let script = wd.join("check_found.py");
+        if let Err(e) = write_ghidra_scripts(&wd) {
+            jobs::note(&self.log, format!("check: could not write its script: {e}"));
+            return;
+        }
+        let args = vec![
+            script.display().to_string(),
+            "--repo".to_string(),
+            settings::repo(&self.s).display().to_string(),
+            "--out".to_string(),
+            self.s.sweep_dir.trim().to_string(),
+            "--version".to_string(),
+            self.s.version.clone(),
+        ];
+        let c = self.py(args, CHECK_FOUND);
+        self.run(c);
+    }
+
+    /// What the bulk Ghidra run found, against our own catalogue. Updates by itself when a run ends.
+    fn found_tab(&mut self, ui: &mut egui::Ui) {
+        let running = self.active.iter().any(|r| r.label == BULK_GHIDRA || r.label == SCAN_ALL);
+        let checking = self.active.iter().any(|r| r.label == CHECK_FOUND);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("version").weak());
+            for (v, name) in [("us", "US (SCUS_974.65)"), ("pal", "PAL (SCES_532.85)")] {
+                if ui.selectable_label(self.s.version == v, name).clicked() {
+                    self.s.version = v.to_string();
+                }
+            }
+            ui.separator();
+            if running {
+                ui.spinner();
+                ui.label(RichText::new(format!("analyzing {}, {}this tab updates when the run ends", self.bulk_run_ver.to_uppercase(), self.bulk_done_text())).weak());
+            } else {
+                self.bulk_buttons(ui);
+                let tip = "compare the tables on disk with our catalogue again, without running Ghidra";
+                if ui.add_enabled(!checking && self.bulk_elfs > 0, egui::Button::new("Check again")).on_hover_text(tip).clicked() {
+                    self.check_found();
+                }
+            }
+        });
+        if self.found.is_empty() {
+            ui.label(if self.bulk_elfs > 0 {
+                "The tables of this disc are not checked yet. A run checks them when it ends; \"Check again\" does it now."
+            } else {
+                "No bulk Ghidra analysis of this disc yet. \"Analyze all\" starts one."
+            });
+            return;
+        }
+        readable_bars(ui);
+        let dark = ui.visuals().dark_mode;
+        let edge = ui.clip_rect().right().min(ui.max_rect().right()) - 14.0;
+        let fit = move |ui: &egui::Ui, after: f32| (edge - ui.cursor().left() - after).max(60.0);
+        let sum = |f: fn(&FoundProgram) -> usize| self.found.iter().map(f).sum::<usize>();
+        let (ours, good, size) = (sum(|p| p.ours), sum(|p| p.confirmed), sum(|p| p.size));
+        let (missed, rejected, review) = (sum(|p| p.missed), sum(|p| p.rejected), sum(|p| p.review));
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("found {:.1}%", 100.0 * (good + size) as f64 / ours.max(1) as f64)).strong());
+            let w = fit(ui, 0.0);
+            ui.add(
+                egui::ProgressBar::new(((good + size) as f64 / ours.max(1) as f64) as f32)
+                    .desired_width(w)
+                    .text(format!("{} of our {} functions, over {} programs", good + size, ours, self.found.len()))
+                    .fill(bar_fill(true, dark)),
+            );
+        });
+        ui.label(
+            RichText::new("Each find is checked against our catalogue. A new one counts only if it fits a gap and its code passes; our catalogue is not changed.")
+                .weak(),
+        );
+        ui.separator();
+        egui::ScrollArea::vertical().id_salt("found-programs").max_height(ui.available_height() * 0.5).auto_shrink([false, true]).show(ui, |ui| {
+            for p in &self.found {
+                ui.horizontal(|ui| {
+                    // a cell of its own width, so that the bars start in one line
+                    let left = ui.cursor().left();
+                    ui.label(RichText::new(&p.name).monospace().small());
+                    ui.add_space((left + 160.0 - ui.cursor().left()).max(0.0));
+                    ui.label(RichText::new(format!("{}/{}", p.confirmed + p.size, p.ours)).monospace().small());
+                    ui.add_space((left + 250.0 - ui.cursor().left()).max(0.0));
+                    let w = fit(ui, 190.0);
+                    ui.add(egui::ProgressBar::new(((p.confirmed + p.size) as f64 / p.ours.max(1) as f64) as f32).desired_width(w));
+                    ui.label(RichText::new(format!("{:>3} new {:>4} rejected", p.new, p.rejected)).monospace().small().weak());
+                });
+            }
+        });
+        ui.separator();
+        ui.horizontal(|ui| {
+            for (key, label) in [
+                ("new", format!("new ({})", self.found_new)),
+                ("review", format!("our catalogue may be wrong ({review})")),
+                ("rejected", format!("rejected ({rejected})")),
+                ("size", format!("other size ({size})")),
+                ("missed", format!("missed by Ghidra ({missed})")),
+            ] {
+                ui.selectable_value(&mut self.found_show, key.to_string(), label);
+            }
+            ui.add(egui::TextEdit::singleline(&mut self.found_filter).hint_text("filter…").desired_width(180.0));
+        });
+        let want = self.found_filter.trim().to_lowercase();
+        let idx: Vec<usize> = (0..self.found_rows.len())
+            .filter(|&i| self.found_rows[i].state == self.found_show && (want.is_empty() || self.found_rows[i].text.to_lowercase().contains(&want)))
+            .collect();
+        if idx.is_empty() {
+            ui.label(RichText::new(if want.is_empty() && self.found_show == "new" { "nothing new: our catalogue already has every function that passed" } else { "none" }).weak());
+        }
+        egui::ScrollArea::vertical().id_salt("found-rows").auto_shrink([false, false]).show_rows(ui, 18.0, idx.len(), |ui, range| {
+            for k in range {
+                ui.label(RichText::new(&self.found_rows[idx[k]].text).monospace().small());
+            }
+        });
+    }
+
+    /// One button per disc. The disc is selected too, so the counts and the Found tab show its run.
+    fn bulk_buttons(&mut self, ui: &mut egui::Ui) {
+        for version in ["us", "pal"] {
+            let tip = "run Ghidra on main, frontbin and every level of this disc; \
+                       finished programs are kept, so it can be stopped and continued";
+            if ui.button(format!("Analyze all {}", version.to_uppercase())).on_hover_text(tip).clicked() {
+                self.s.version = version.to_string();
+                self.bulk_analyze();
+            }
+        }
+    }
+
+    /// How many tables there are, while the disc being analysed is the one shown.
+    fn bulk_done_text(&self) -> String {
+        if self.bulk_run_ver == self.s.version { format!("{} tables; ", self.bulk_elfs) } else { String::new() }
+    }
+
+    fn bulk_run_name(&self) -> String {
+        if self.active.iter().any(|r| r.label == SCAN_ALL) { "all files".to_string() } else { self.bulk_run_ver.to_uppercase() }
+    }
+
+    /// Every file of the Game list through Ghidra (ghidra/scan_all.py).
+    fn scan_all(&mut self) {
+        self.scan_games();
+        if self.game_files.is_empty() {
+            jobs::note(&self.log, "scan all: no game files in the game folder".to_string());
+            return;
+        }
+        let wd = self.ghidra_workdir();
+        let list = wd.join("scan_all_files.txt");
+        let text: String = self.game_files.iter().map(|(_, p)| format!("{}\n", p.display())).collect();
+        if let Err(e) = std::fs::create_dir_all(&wd).and_then(|_| std::fs::write(&list, text)) {
+            jobs::note(&self.log, format!("scan all: could not write its list: {e}"));
+            return;
+        }
+        let more = ["--files".to_string(), list.display().to_string(), "--result".to_string(), wd.join("scan_all.txt").display().to_string()];
+        self.bulk_start("scan_all.py", SCAN_ALL, &more);
+    }
+
+    /// What the last scan of all files said (scan_all.txt).
+    fn load_scanned(&mut self) {
+        let text = std::fs::read_to_string(self.ghidra_workdir().join("scan_all.txt")).unwrap_or_default();
+        let mut lines = text.lines();
+        self.scanned_note = lines.next().unwrap_or_default().to_string();
+        self.scanned = lines
+            .filter_map(|l| {
+                let mut c = l.split('\t');
+                let (path, state, functions) = (c.next()?, c.next()?, c.next()?);
+                let what = match state {
+                    "image" => "disc image".to_string(),
+                    "missing" => "no result".to_string(),
+                    "same" => format!("{functions} functions (a copy)"),
+                    _ => format!("{functions} functions"),
+                };
+                Some((path.to_string(), what))
+            })
+            .collect();
+    }
+
+    /// Analyse every program of the selected disc (ghidra/bulk_analyze.py).
+    fn bulk_analyze(&mut self) {
+        let more = ["--version".to_string(), self.s.version.clone()];
+        self.bulk_start("bulk_analyze.py", BULK_GHIDRA, &more);
+    }
+
+    fn bulk_start(&mut self, script: &str, label: &str, more: &[String]) {
+        self.bulk_run_ver = self.s.version.clone();
+        if !is_ghidra_install(Path::new(self.s.ghidra_dir.trim())) {
+            self.s.ghidra_dir = detect_ghidra();
+        }
+        if self.s.sweep_dir.trim().is_empty() {
+            self.s.sweep_dir = settings::default_sweep_dir();
+        }
+        let wd = self.ghidra_workdir();
+        let (script, dump) = (wd.join(script), wd.join("rac4_dump_functions.py"));
+        let written = write_ghidra_scripts(&wd)
+            .and_then(|_| std::fs::write(&dump, GHIDRA_DUMP_PY));
+        if let Err(e) = written {
+            jobs::note(&self.log, format!("bulk Ghidra: could not write its scripts: {e}"));
+            return;
+        }
+        let mut args = vec!["-u".to_string(), script.display().to_string()];
+        for (flag, value) in [
+            ("--ghidra", self.s.ghidra_dir.trim().to_string()),
+            ("--repo", settings::repo(&self.s).display().to_string()),
+            ("--out", self.s.sweep_dir.trim().to_string()),
+            ("--dump", dump.display().to_string()),
+        ] {
+            args.push(flag.to_string());
+            args.push(value);
+        }
+        args.extend_from_slice(more);
+        if self.bulk_again {
+            args.push("--again".to_string());
+        }
+        let c = self.py(args, label);
+        self.run(c);
     }
 
     fn ghidra_workdir(&self) -> PathBuf {
@@ -945,6 +1454,7 @@ impl App {
         const GUIDES: &[(&str, &str)] = &[
             ("libm matching (core_text)", include_str!("../guides/libm-matching.md")),
             ("shared overlay matching (L00)", include_str!("../guides/shared-overlay-matching.md")),
+            ("diff-guided solver (try_func.py --solve)", include_str!("../guides/diff-guided-solver.md")),
         ];
         ui.heading("Porting guides");
         ui.label("Methodology notes for deriving matches; rendered as plain text.");
@@ -1053,13 +1563,14 @@ impl App {
             .weak(),
         );
         ui.separator();
-        let port = std::path::Path::new(
-            r"C:\Users\irish\Desktop\strata-ai\recompilers\ratchet-gladiator-native\port",
-        );
+        let Some(recomp) = settings::recompilers() else {
+            ui.label("The recompiler projects are not on this PC. They are optional; nothing else needs them.");
+            ui.label(RichText::new("To use this tab, put them in a folder named \"recompilers\" beside rac4-workbench.").weak());
+            return;
+        };
+        let port = recomp.join("ratchet-gladiator-native").join("port");
         let rec = port.join("gen_gl").join("rec");
-        let out = std::path::Path::new(
-            r"C:\Users\irish\Desktop\strata-ai\recompilers\rac4-rec-data",
-        );
+        let out = recomp.join("rac4-rec-data");
         let n_crates = std::fs::read_dir(&rec)
             .map(|rd| rd.filter_map(|e| e.ok()).filter(|e| e.path().is_dir()).count())
             .unwrap_or(0);
@@ -1106,7 +1617,7 @@ impl App {
     fn deps_tab(&mut self, ui: &mut egui::Ui) {
         ui.heading("Dependencies — recompiler projects & build prerequisites");
         ui.separator();
-        let recomp = std::path::Path::new(r"C:\Users\irish\Desktop\strata-ai\recompilers");
+        let recomp = settings::recompilers().unwrap_or_default();
         let projects: &[(&str, &str, &str)] = &[
             ("ratchet-gladiator-native", "GPLv3", "Ratchet: Gladiator native AOT + wgpu; recgen tool + 262 pre-gen crates; ISO reader gated on SCES-50916/97199"),
             ("ps2-native-recomp", "MIT", "General PS2 recompiler (C++ native Windows/Linux); the only one here whose code can be adapted into C"),
@@ -1125,7 +1636,7 @@ impl App {
                 let present = if *name == "OpenRAC / rac4-decomp" {
                     true
                 } else {
-                    recomp.join(name).exists()
+                    !recomp.as_os_str().is_empty() && recomp.join(name).exists()
                 };
                 ui.label(RichText::new(if present { "yes" } else { "NO" }).color(if present {
                     egui::Color32::GREEN
@@ -1210,6 +1721,101 @@ impl App {
         out
     }
 
+    /// Match US, PAL and the build by code (cross_match_cli.py). No Ghidra needed, so it takes seconds.
+    fn cross_check(&mut self) {
+        let wd = self.ghidra_workdir();
+        if let Err(e) = write_ghidra_scripts(&wd) {
+            jobs::note(&self.log, format!("cross-check: could not write its script: {e}"));
+            return;
+        }
+        let args = vec![
+            wd.join("cross_match_cli.py").display().to_string(),
+            "--repo".to_string(),
+            settings::repo(&self.s).display().to_string(),
+            "--out".to_string(),
+            Path::new(self.s.sweep_dir.trim()).join("cross_check.json").display().to_string(),
+        ];
+        let c = self.py(args, CROSS_CHECK);
+        self.run(c);
+        self.tab = Tab::Ghidra; // its result is shown there
+    }
+
+    /// Ghidra's C into drafts the solver starts from; REPAIR only writes the missing and damaged ones.
+    fn sanitize(&mut self, repair: bool) {
+        let from = Path::new(self.s.sweep_dir.trim()).join("us").join("c").display().to_string();
+        let mut args = vec!["-u".to_string(), "tools/ghidra_bulk_prep.py".to_string(), "sanitize".to_string(), "--drafts-dir".to_string(), from];
+        if repair {
+            args.push("--repair".to_string());
+        }
+        let c = self.py(args, SANITIZE);
+        self.run(c);
+        self.tab = Tab::Console;
+    }
+
+    /// The solver's exact results into src/; PREVIEW only says which.
+    fn promote(&mut self, preview: bool) {
+        let mut args = list(&["-u", "tools/ghidra_bulk_prep.py", "promote"]);
+        if preview {
+            args.push("--dry-run".to_string());
+        }
+        let c = self.py(args, if preview { "promote preview" } else { PROMOTE });
+        self.run(c);
+        self.tab = Tab::Console;
+    }
+
+    /// Whole-disc work on the Ghidra tab: the bulk run, and the match of US, PAL and the build.
+    fn cross_section(&mut self, ui: &mut egui::Ui) {
+        egui::CollapsingHeader::new("Whole discs: US, PAL and the build").default_open(true).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if self.active.iter().any(|r| r.label == BULK_GHIDRA || r.label == SCAN_ALL) {
+                    ui.spinner();
+                    ui.label(RichText::new(format!("analyzing {}; progress is on the Console tab", self.bulk_run_name())).weak());
+                } else {
+                    self.bulk_buttons(ui);
+                }
+                let running = self.active.iter().any(|r| r.label == CROSS_CHECK);
+                let tip = "match the functions of US, PAL and your build by their code, not their address; takes seconds, without Ghidra";
+                if ui.add_enabled(!running, egui::Button::new("Cross-check US / PAL / build")).on_hover_text(tip).clicked() {
+                    self.cross_check();
+                }
+                if running {
+                    ui.spinner();
+                }
+                let sanitizing = self.active.iter().any(|r| r.label == SANITIZE);
+                let tip = "turn Ghidra's C of the US functions without a match into plain C the solver starts from \
+                           (build/try/<func>/sanitized_draft.c); run it again after a new bulk run";
+                if ui.add_enabled(!sanitizing, egui::Button::new("Sanitize Ghidra C")).on_hover_text(tip).clicked() {
+                    self.sanitize(false);
+                }
+                let tip = "write only the drafts that are missing or damaged (no signature, Ghidra's own names left in, undeclared calls) \
+                           and leave the good ones alone; a damaged one Ghidra has no usable C for is removed";
+                if ui.add_enabled(!sanitizing, egui::Button::new("Repair drafts")).on_hover_text(tip).clicked() {
+                    self.sanitize(true);
+                }
+                if sanitizing {
+                    ui.spinner();
+                }
+                if !self.cross.rows.is_empty() {
+                    ui.add(egui::TextEdit::singleline(&mut self.cross_filter).hint_text("find a match by name or address…").desired_width(230.0));
+                }
+            });
+            for line in &self.cross.discs {
+                ui.label(RichText::new(line).small());
+            }
+            let want = self.cross_filter.trim().trim_start_matches("0x").to_lowercase();
+            if want.is_empty() {
+                return;
+            }
+            let hits: Vec<&String> = self.cross.rows.iter().filter(|r| r.to_lowercase().contains(&want)).collect();
+            ui.label(RichText::new(format!("{} matches", hits.len())).weak());
+            egui::ScrollArea::both().id_salt("cross-rows").max_height(160.0).auto_shrink([false, true]).show_rows(ui, 16.0, hits.len(), |ui, range| {
+                for k in range {
+                    ui.add(egui::Label::new(RichText::new(hits[k]).monospace().small()).extend());
+                }
+            });
+        });
+    }
+
     fn ghidra_tab(&mut self, ui: &mut egui::Ui) {
         ui.heading("Ghidra function discovery");
         ui.label(
@@ -1279,6 +1885,7 @@ impl App {
                 ui.label(RichText::new(&self.ghidra_status).small());
             }
         });
+        self.cross_section(ui);
         ui.separator();
         ui.horizontal(|ui| {
             ui.add(
@@ -1513,33 +2120,22 @@ impl App {
             jobs::note(&self.log, format!("game folder not found: {}", dir.display()));
             return;
         }
+        // the game's files in the folder and up to three folders below it (us/levels, pal/levels)
         let mut found: Vec<(String, PathBuf)> = Vec::new();
-        let known = [
-            "SCUS_974.65.elf",
-            "SCUS_974.65.iso",
-            "SCUS_974.65",
-            "SCES_532.85.elf",
-            "SCES_532.85.iso",
-            "SCES_532.85",
-            "rac4.elf",
-        ];
-        for name in known {
-            let p = dir.join(name);
-            if p.is_file() {
-                found.push((name.to_string(), p));
-            }
-        }
-        if let Ok(rd) = std::fs::read_dir(&dir) {
-            for e in rd.flatten() {
-                let p = e.path();
-                let is_elf = p.is_file() && p.extension().map(|x| x == "elf").unwrap_or(false);
-                if is_elf && !found.iter().any(|(_, f)| f == &p) {
-                    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut folders = vec![(dir.clone(), 0)];
+        while let Some((folder, depth)) = folders.pop() {
+            for p in std::fs::read_dir(&folder).into_iter().flatten().flatten().map(|e| e.path()) {
+                if p.is_dir() {
+                    if depth < 3 {
+                        folders.push((p, depth + 1));
+                    }
+                } else if is_game_file(&p) {
+                    let name = p.strip_prefix(&dir).unwrap_or(&p).to_string_lossy().replace('\\', "/");
                     found.push((name, p));
                 }
             }
         }
-        found.sort_by(|a, b| a.0.cmp(&b.0));
+        found.sort_by_key(|(name, _)| (name.matches('/').count(), name.clone()));
         let n = found.len();
         self.game_files = found;
         jobs::note(&self.log, format!("game scan: {n} binar{} in {}", if n == 1 { "y" } else { "ies" }, dir.display()));
@@ -1549,6 +2145,20 @@ impl App {
         }
         if self.s.game_selected.is_empty() {
             self.s.game_selected = self.game_files.first().map(|(_, p)| p.to_string_lossy().into_owned()).unwrap_or_default();
+        }
+    }
+
+    /// Pick a game file: its disc becomes the selected version, and an ELF the Ghidra tab's target.
+    fn select_game(&mut self, p: &Path) {
+        self.s.game_selected = p.to_string_lossy().into_owned();
+        let path = self.s.game_selected.replace('\\', "/").to_lowercase();
+        if path.contains("/pal/") || path.contains("sces") {
+            self.s.version = "pal".to_string();
+        } else if path.contains("/us/") || path.contains("scus") {
+            self.s.version = "us".to_string();
+        }
+        if is_elf(p) {
+            self.s.ghidra_elf = self.s.game_selected.clone();
         }
     }
 
@@ -1586,6 +2196,7 @@ impl App {
                 let c = self.py(args, "try_func");
                 self.run(c);
             }
+            "solve" => self.solve(None),
             "wave" => {
                 let name = if self.wave_name.is_empty() { "q1".to_string() } else { self.wave_name.clone() };
                 let mut args = vec!["tools/wave.py".to_string(), "plan".to_string(), name];
@@ -1703,20 +2314,25 @@ impl App {
                 let c = self.py(args, "convert_gl_to_us");
                 self.run(c);
             }
-            "adopt" => {
-                let foreign = val(&self.s, "foreign");
-                if foreign.is_empty() {
-                    jobs::note(&self.log, "set the foreign ref switch (e.g. sternaljet/decomp/sternaljet-batch1)");
+            "openracfetch" => {
+                if self.active.iter().any(|r| r.label == OPENRAC_FETCH) {
+                    jobs::note(&self.log, "an OpenRAC fetch is already running");
                     return;
                 }
-                let mut args = vec!["tools/adopt_foreign.py".to_string(), "--foreign".to_string(), foreign];
-                if on(&self.s, "fetch") {
-                    args.push("--fetch".to_string());
+                let Some(script) = update_script() else {
+                    jobs::note(&self.log, "update-from-openrac.py was not found in the Rac4 Workbench folder");
+                    return;
+                };
+                let mut args = vec![
+                    "-u".to_string(),
+                    script.display().to_string(),
+                    "--repo".to_string(),
+                    settings::repo(&self.s).display().to_string(),
+                ];
+                if on(&self.s, "preview") {
+                    args.push("--preview".to_string());
                 }
-                if on(&self.s, "apply") {
-                    args.push("--apply".to_string());
-                }
-                let c = self.py(args, "adopt_foreign");
+                let c = self.py(args, OPENRAC_FETCH);
                 self.run(c);
             }
             "xport" => {
@@ -1952,6 +2568,28 @@ impl App {
         (names.len(), total)
     }
 
+    /// Bring everything on the Progress tab up to date (progress_check.py); poll() reloads it at the end.
+    fn progress_check(&mut self) {
+        let wd = self.ghidra_workdir();
+        let script = wd.join("progress_check.py");
+        if let Err(e) = write_ghidra_scripts(&wd).and_then(|_| std::fs::write(&script, include_str!("../progress_check.py"))) {
+            jobs::note(&self.log, format!("progress check: could not write its script: {e}"));
+            return;
+        }
+        let args = vec![
+            script.display().to_string(),
+            "--repo".to_string(),
+            settings::repo(&self.s).display().to_string(),
+            "--tables".to_string(),
+            self.s.sweep_dir.trim().to_string(),
+            "--result".to_string(),
+            wd.join("progress_check.txt").display().to_string(),
+        ];
+        let c = self.py(args, PROGRESS_CHECK);
+        self.run(c);
+        self.tab = Tab::Progress; // its result is shown there
+    }
+
     fn progress_tab(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             if ui.button("Refresh").clicked() {
@@ -1969,16 +2607,36 @@ impl App {
                 let c = self.py(list(&["tools/progress.py", "--version", "pal", "--write"]), "progress pal");
                 self.run(c);
             }
-            if ui.button("progress --check").clicked() {
-                let c = self.py(list(&["tools/progress.py", "--check"]), "progress check");
-                self.run(c);
+            let checking = self.active.iter().any(|r| r.label == PROGRESS_CHECK);
+            let tip = "recount US and PAL, rewrite both reports, check them against src/, and reload this whole tab";
+            if ui.add_enabled(!checking, egui::Button::new("Progress check (US + PAL)")).on_hover_text(tip).clicked() {
+                self.progress_check();
+            }
+            if checking {
+                ui.spinner();
             }
         });
+        if !self.prog_note.is_empty() {
+            let dark = ui.visuals().dark_mode;
+            for line in self.prog_note.lines() {
+                let text = RichText::new(line).small();
+                ui.label(if line.starts_with("error:") { text.color(Level::Error.color(dark)) } else { text.weak() });
+            }
+        }
         ui.horizontal(|ui| {
             ui.label(RichText::new("version").weak());
             ui.selectable_value(&mut self.prog_pal, false, "US (SCUS_974.65)");
             ui.selectable_value(&mut self.prog_pal, true, "PAL (SCES_532.85)");
         });
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.progress_body(ui));
+    }
+
+    /// The bars, in one scrolling column. Each fills its row up to the edge of the window.
+    fn progress_body(&mut self, ui: &mut egui::Ui) {
+        // the visible edge, taken once: a row that is too wide would widen the ones after it
+        let edge = ui.clip_rect().right().min(ui.max_rect().right()) - 14.0;
+        // what is left of the row for a bar, keeping `after` for the text behind it
+        let fit = move |ui: &egui::Ui, after: f32| (edge - ui.cursor().left() - after).max(60.0);
         let shown = if self.prog_pal {
             self.pal.clone().or_else(|| self.report.clone())
         } else {
@@ -1992,19 +2650,26 @@ impl App {
             ));
             return;
         };
+        readable_bars(ui);
         let dark = ui.visuals().dark_mode;
         ui.horizontal(|ui| {
             ui.label(RichText::new(format!("functions {:.1}%", 100.0 * r.overall.matched_functions as f64 / r.overall.total_functions.max(1) as f64)).strong());
+            let w = fit(ui, 0.0);
             ui.add(
                 egui::ProgressBar::new((r.overall.matched_functions as f64 / r.overall.total_functions.max(1) as f64) as f32)
+                    .desired_width(w)
                     .text(format!("{} of {}", r.overall.matched_functions, r.overall.total_functions))
-                    .fill(Level::Verdict.color(dark)),
+                    .fill(bar_fill(true, dark)),
             );
+        });
+        ui.horizontal(|ui| {
             ui.label(RichText::new(format!("code {:.2}%", r.overall.code_percent)).strong());
+            let w = fit(ui, 240.0);
             ui.add(
                 egui::ProgressBar::new((r.overall.code_percent / 100.0) as f32)
+                    .desired_width(w)
                     .text(format!("{} of {}", repo::fmt_bytes(r.overall.matched_code), repo::fmt_bytes(r.overall.total_code)))
-                    .fill(Level::Build.color(dark)),
+                    .fill(bar_fill(false, dark)),
             );
             ui.label(RichText::new(format!("fuzzy {:.2}%", r.overall.fuzzy)).weak());
             if let Some(core) = r.categories.iter().find(|c| c.name == "Main program") {
@@ -2017,32 +2682,78 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(format!(
                     "PAL C {:.1}%", 100.0 * self.pal_cov.0 as f64 / self.pal_cov.1 as f64)).strong());
+                let w = fit(ui, 0.0);
                 ui.add(
                     egui::ProgressBar::new((self.pal_cov.0 as f64 / self.pal_cov.1 as f64) as f32)
-                        .text(format!("{} PAL C of {}", self.pal_cov.0, self.pal_cov.1)),
+                        .desired_width(w)
+                    .text(format!("{} PAL C of {}", self.pal_cov.0, self.pal_cov.1)),
                 );
             });
             ui.label(RichText::new("Distinct functions with matched C in src/pal/ (the port), vs the catalog total.").weak());
             ui.separator();
         }
-        header(ui, &[(38, "name"), (13, "functions"), (19, "code"), (6, "code %"), (5, "fuzzy")]);
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        // what Ghidra found on each disc; found is not matched, so it has its own bars
+        ui.label(RichText::new("Found by Ghidra, checked against our catalogue").strong());
+        for (version, programs) in &self.found_both {
+            let sum = |f: fn(&FoundProgram) -> usize| programs.iter().map(f).sum::<usize>();
+            let (ours, good) = (sum(|p| p.ours), sum(|p| p.confirmed + p.size));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(version.to_uppercase()).monospace().small());
+                if programs.is_empty() {
+                    ui.label(RichText::new("not analyzed yet: \"Analyze all\" on the left starts it").small().weak());
+                    return;
+                }
+                let w = fit(ui, 330.0);
+                ui.add(
+                    egui::ProgressBar::new((good as f64 / ours.max(1) as f64) as f32)
+                        .desired_width(w)
+                        .text(format!("{} of {} in {} programs ({:.1}%)", good, ours, programs.len(), 100.0 * good as f64 / ours.max(1) as f64)),
+                );
+                ui.label(RichText::new(format!("{} new, {} missed, {} to review, {} rejected", sum(|p| p.new), sum(|p| p.missed), sum(|p| p.review), sum(|p| p.rejected))).small().weak());
+            });
+        }
+        ui.label(RichText::new("C from Ghidra: drafts, not matched code").strong());
+        if self.ghidra_c.is_empty() {
+            ui.label(RichText::new("none yet: \"Analyze all\" on the left makes it").small().weak());
+        }
+        for (version, [ok, bad, total]) in &self.ghidra_c {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(version.to_uppercase()).monospace().small());
+                let w = fit(ui, 330.0);
+                let part = *ok as f64 / (*total).max(1) as f64;
+                ui.add(egui::ProgressBar::new(part as f32).desired_width(w).text(format!("{ok} of {total} functions ({:.1}%)", 100.0 * part)));
+                ui.label(RichText::new(format!("{bad} break off, {} without", total.saturating_sub(ok + bad))).small().weak())
+                    .on_hover_text("breaks off: the function's code is encrypted on the disc, or it jumps out of the program");
+            });
+        }
+        ui.separator();
+        // columns at fixed places: the names are too uneven for padding with spaces
+        let columns = |ui: &mut egui::Ui, cells: [RichText; 4]| {
+            let left = ui.cursor().left();
+            for (cell, end) in cells.into_iter().zip([250.0, 350.0, 480.0, 530.0]) {
+                ui.label(cell.monospace().small());
+                ui.add_space((left + end - ui.cursor().left()).max(0.0));
+            }
+        };
+        ui.horizontal(|ui| {
+            columns(ui, ["name", "functions", "code", "code %"].map(|c| RichText::new(c).strong()));
+            ui.add_space(fit(ui, 60.0));
+            ui.label(RichText::new("fuzzy").strong().monospace().small());
+        });
+        ui.scope(|ui| {
             for c in &r.categories {
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "{:38} {:>6} / {:>6} {:>9} / {:>9} {:>5.2}",
-                            c.name,
-                            c.matched_functions,
-                            c.total_functions,
-                            repo::fmt_bytes(c.matched_code),
-                            repo::fmt_bytes(c.total_code),
-                            c.code_percent
-                        ))
-                        .monospace()
-                        .small(),
+                    columns(
+                        ui,
+                        [
+                            RichText::new(&c.name),
+                            RichText::new(format!("{} / {}", c.matched_functions, c.total_functions)),
+                            RichText::new(format!("{} / {}", repo::fmt_bytes(c.matched_code), repo::fmt_bytes(c.total_code))),
+                            RichText::new(format!("{:.2}", c.code_percent)),
+                        ],
                     );
-                    ui.add(egui::ProgressBar::new((c.code_percent / 100.0) as f32));
+                    let w = fit(ui, 60.0);
+                    ui.add(egui::ProgressBar::new((c.code_percent / 100.0) as f32).desired_width(w));
                     ui.label(RichText::new(format!("{:>5.2}", c.fuzzy)).monospace().small().weak());
                 });
             }
@@ -2050,7 +2761,7 @@ impl App {
         if let (Some(u), Some(p)) = (self.report.clone(), self.pal.clone()) {
             ui.separator();
             ui.label(RichText::new("PAL parity: the same code base, the PAL disc").strong());
-            header(ui, &[(38, "name"), (6, "us %"), (6, "pal %"), (6, "delta")]);
+            header(ui, &[(38, "name"), (6, "us %"), (6, "pal %"), (6, "delta"), (12, "us | pal")]);
             for c in &u.categories {
                 if let Some(q) = p.categories.iter().find(|q| q.name == c.name) {
                     let d = q.code_percent - c.code_percent;
@@ -2062,6 +2773,19 @@ impl App {
                                 .small()
                                 .color(if d.abs() < 0.01 { Level::Verdict.color(dark) } else { Level::Warn.color(dark) }),
                         );
+                        // the two discs side by side: US, then PAL
+                        let w = ((fit(ui, 0.0) - ui.spacing().item_spacing.x) / 2.0).max(40.0);
+                        ui.add(
+                            egui::ProgressBar::new((c.code_percent / 100.0) as f32)
+                                .desired_width(w)
+                                .text(RichText::new(format!("US {:.2}%", c.code_percent)).small()),
+                        );
+                        ui.add(
+                            egui::ProgressBar::new((q.code_percent / 100.0) as f32)
+                                .desired_width(w)
+                                .text(RichText::new(format!("PAL {:.2}%", q.code_percent)).small())
+                                .fill(bar_fill(true, dark)),
+                        );
                     });
                 }
             }
@@ -2072,10 +2796,12 @@ impl App {
             ui.label(RichText::new("Matched functions: US vs PAL").strong());
             ui.horizontal(|ui| {
                 ui.label(RichText::new("us").monospace().small());
+                let w = fit(ui, 0.0);
                 ui.add(
                     egui::ProgressBar::new(
                         (u.overall.matched_functions as f64 / u.overall.total_functions.max(1) as f64) as f32,
                     )
+                    .desired_width(w)
                     .text(format!(
                         "{} / {}",
                         u.overall.matched_functions, u.overall.total_functions
@@ -2084,10 +2810,12 @@ impl App {
             });
             ui.horizontal(|ui| {
                 ui.label(RichText::new("pal").monospace().small());
+                let w = fit(ui, 0.0);
                 ui.add(
                     egui::ProgressBar::new(
                         (p.overall.matched_functions as f64 / p.overall.total_functions.max(1) as f64) as f32,
                     )
+                    .desired_width(w)
                     .text(format!(
                         "{} / {}",
                         p.overall.matched_functions, p.overall.total_functions
@@ -2106,19 +2834,23 @@ impl App {
                 ))
                 .strong(),
             );
+            let w = fit(ui, 0.0);
             ui.add(
                 egui::ProgressBar::new((tm as f64 / tt.max(1) as f64) as f32)
+                    .desired_width(w)
                     .text(format!("{} of {} matched, {} open", tm, tt, tt - tm)),
             );
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.scope(|ui| {
                 for l in &self.levels {
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(format!("{:4} {:34}", l.id, l.name)).monospace().small(),
                         );
+                        let w = fit(ui, 0.0);
                         ui.add(
                             egui::ProgressBar::new((l.matched as f64 / l.total.max(1) as f64) as f32)
-                                .text(format!("{}/{}", l.matched, l.total)),
+                                .desired_width(w)
+                    .text(format!("{}/{}", l.matched, l.total)),
                         );
                     });
                 }
@@ -2209,6 +2941,7 @@ impl App {
         ui.separator();
         let dir = self.s.sweep_dir.clone();
         let ver = self.s.version.clone();
+        let repo_root = settings::repo(&self.s);
         ui.horizontal(|ui| {
             ui.label(RichText::new("discovered functions").strong());
             ui.add(
@@ -2224,7 +2957,7 @@ impl App {
             };
         });
         if let Some(id) = self.lv_sel.clone() {
-            let all = self.lv_cache.entry(id.clone()).or_insert_with(|| load_sweep(&dir, &ver, &id));
+            let all = self.lv_cache.entry(id.clone()).or_insert_with(|| load_level(&repo_root, &dir, &ver, &id));
             let q = self.lv_text.trim().to_lowercase();
             let idx: Vec<usize> = all
                 .iter()
@@ -2281,7 +3014,7 @@ impl App {
             ui.add(egui::TextEdit::singleline(&mut self.f_text).hint_text("filter name…").desired_width(190.0));
             ui.add(egui::TextEdit::singleline(&mut self.f_min).desired_width(40.0));
             ui.label("size");
-            ui.add(egui::TextEdit::singleline(&mut self.f_max).desired_width(40.0));
+            ui.add(egui::TextEdit::singleline(&mut self.f_max).hint_text("max").desired_width(40.0));
             egui::ComboBox::from_id_salt("area")
                 .selected_text(AREAS[self.f_area])
                 .show_ui(ui, |ui| {
@@ -2368,7 +3101,7 @@ impl App {
             ui.separator();
             let root = settings::repo(&self.s);
             let try_dir = root.join("build").join("try").join(&r.name);
-            let srcp = root.join(repo::src_path(&r.name, &r.area, r.addr));
+            let srcp = root.join(repo::src_file(&r, &self.s.version));
             ui.label(
                 RichText::new(format!("{}  {:08X}  {} bytes  area {}  {}", r.name, r.addr, r.size, r.area, r.cls))
                     .strong(),
@@ -2376,7 +3109,7 @@ impl App {
             ui.columns(2, |cols| {
                 let claim = if r.claim.is_empty() { "unclaimed".to_string() } else { format!("claimed by {}", r.claim) };
                 let rows1 = vec![
-                    format!("src   {}", repo::src_path(&r.name, &r.area, r.addr)),
+                    format!("src   {}", repo::src_file(&r, &self.s.version)),
                     format!("map   {}  closeness {:.2}", if r.status.is_empty() { "not mapped" } else { &r.status }, r.closeness),
                     format!("try   build/try/{}", r.name),
                     format!("packet build/try/{}/CONTEXT.md", r.name),
@@ -2862,6 +3595,80 @@ impl App {
         );
     }
 
+    /// The solver's buttons; they share their options with the tools panel.
+    fn solve_row(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            let func = self.try_func.clone();
+            let one = ui.add_enabled(!func.is_empty(), egui::Button::new(RichText::new("Solve this function").strong()));
+            if one.on_hover_text("search for a match from its near miss, best.c or an m2c draft; the result is best.c").clicked() {
+                self.solve(Some(func));
+            }
+            if ui.button("Solve batch").on_hover_text("every function without a match, smallest first").clicked() {
+                self.solve(None);
+            }
+            let busy = self.active.iter().any(|r| r.label.starts_with(PROMOTE));
+            let tip = "check every result of the solver again and say which exact ones can go into src/; changes nothing there";
+            if ui.add_enabled(!busy, egui::Button::new("Promote: preview")).on_hover_text(tip).clicked() {
+                self.promote(true);
+            }
+            let tip = "put the exact results into src/, with the maps and the progress updated; \
+                       each one's bytes and addresses are checked against the disc first";
+            if ui.add_enabled(!busy, egui::Button::new("Promote matches")).on_hover_text(tip).clicked() {
+                self.promote(false);
+            }
+            if busy {
+                ui.spinner();
+            }
+            for (opt, label) in [("llm", "use the model"), ("drafts", "batch: also functions with no C")] {
+                let sw = self.s.tool_sw.entry(format!("solve.{opt}")).or_default();
+                ui.checkbox(&mut sw.on, label);
+            }
+            for (opt, label, width) in [("endpoint", "model at", 150.0), ("area", "area", 70.0), ("maxsize", "max size", 45.0), ("count", "count", 40.0), ("time", "seconds each", 40.0)] {
+                ui.label(label);
+                let sw = self.s.tool_sw.entry(format!("solve.{opt}")).or_default();
+                ui.add(egui::TextEdit::singleline(&mut sw.value).desired_width(width));
+            }
+        });
+    }
+
+    /// The solver: on FUNC, or with None on every function without a match.
+    fn solve(&mut self, func: Option<String>) {
+        let on = |o: &str| self.s.sw_on(&format!("solve.{o}"));
+        let val = |o: &str| self.s.sw_val(&format!("solve.{o}")).trim().to_string();
+        let mut args = vec!["-u".to_string(), "tools/try_func.py".to_string()];
+        let label = match &func {
+            Some(f) => {
+                args.extend([f.clone(), "--solve".to_string(), "--diff".to_string()]);
+                format!("solve {f}")
+            }
+            None => {
+                let area = val("area");
+                args.push(if area.is_empty() { "--solve-all".to_string() } else { format!("--solve-all={area}") });
+                if on("drafts") {
+                    args.push("--drafts".to_string());
+                }
+                for (opt, flag) in [("maxsize", "--max-size"), ("count", "--count")] {
+                    if val(opt).parse::<u32>().is_ok() {
+                        args.push(format!("{flag}={}", val(opt)));
+                    }
+                }
+                "solve batch".to_string()
+            }
+        };
+        if val("time").parse::<u32>().is_ok() {
+            args.push(format!("--time={}", val("time")));
+        }
+        if on("llm") {
+            let at = val("endpoint");
+            args.push(format!("--llm={}", if at.is_empty() { "strata" } else { &at }));
+            if on("think") {
+                args.push("--llm-think".to_string());
+            }
+        }
+        let c = self.py(args, &label);
+        self.run(c);
+    }
+
     fn try_tab(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("function").strong());
@@ -2885,6 +3692,7 @@ impl App {
         });
         if self.try_func.is_empty() {
             ui.label("Pick a function on the Functions tab, then write the candidate here.");
+            self.solve_row(ui);
             return;
         }
         let root = settings::repo(&self.s);
@@ -2900,7 +3708,7 @@ impl App {
             }
             if ui.button("Load from src").clicked() {
                 if let Some(r) = self.rows.iter().find(|r| r.name == self.try_func) {
-                    let p = root.join(repo::src_path(&r.name, &r.area, r.addr));
+                    let p = root.join(repo::src_file(r, &self.s.version));
                     self.try_text = std::fs::read_to_string(&p).unwrap_or_default();
                 }
             }
@@ -2936,6 +3744,22 @@ impl App {
                 let c = self.py(args, "try_func");
                 self.run(c);
             }
+            let file = format!("build/try/{}/{}", self.try_func, self.try_file);
+            for (name, script, extra, tip) in [
+                ("Probe flags", "tools/flags_probe.py", "", "compile this file with every compiler and the flag sets matched files use, closest first"),
+                ("Find the difference", "tools/fence_search.py", "--diagnose", "try a fence, a barrier, do-while and a swap at every statement and show what brings it closer; for study, src/ and best.c stay as they are"),
+                ("Permuter", "tools/permuter.py", "--time=300", "random rewrites of this file for five minutes, looking for one closer to the disc; the result is build/try/<func>/permuter/closest.c, read it before using it"),
+                ("Explain order", "tools/sched_explain.py", "", "why the compiler put one instruction before another: its scheduler's choices, cycle by cycle"),
+            ] {
+                if ui.button(name).on_hover_text(tip).clicked() {
+                    let mut args = vec!["-u".to_string(), script.to_string(), self.try_func.clone(), file.clone()];
+                    if !extra.is_empty() {
+                        args.push(extra.to_string());
+                    }
+                    let c = self.py(args, &format!("{} {}", name.to_lowercase(), self.try_func));
+                    self.run(c);
+                }
+            }
             if ui.button("show runs.log").clicked() {
                 let t = std::fs::read_to_string(work.join("runs.log")).unwrap_or_default();
                 for line in t.lines() {
@@ -2965,6 +3789,7 @@ impl App {
             };
             ui.label(RichText::new(label).color(color));
         });
+        self.solve_row(ui);
         ui.horizontal(|ui| {
             ui.label(RichText::new("the candidate C the compiler sees").strong());
             if ui.button("insert header + stub").clicked() {
@@ -3511,7 +4336,7 @@ impl App {
                     }
                 }
                 "near miss" => {
-                    if r.closeness < 0.8 {
+                    if r.status != "near" {
                         continue;
                     }
                 }
@@ -3541,23 +4366,6 @@ fn list(a: &[&str]) -> Vec<String> {
 /// the full per-level inventory TSV exists in `sweep_dir`, that is the
 /// denominator instead: total = every discovered function of the level.
 fn compute_levels(root: &Path, sweep_dir: &str, ver: &str) -> Vec<LevelRow> {
-    // every .c stem under src/overlays (shared/ included), lowercased
-    let mut matched: std::collections::HashSet<String> = std::collections::HashSet::new();
-    fn walk_c(dir: &Path, set: &mut std::collections::HashSet<String>) {
-        let Ok(rd) = std::fs::read_dir(dir) else { return };
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                walk_c(&p, set);
-            } else if p.extension().map(|x| x.eq_ignore_ascii_case("c")).unwrap_or(false) {
-                if let Some(stem) = p.file_stem() {
-                    set.insert(stem.to_string_lossy().to_lowercase());
-                }
-            }
-        }
-    }
-    walk_c(&root.join("src").join("overlays"), &mut matched);
-
     // the full per-level inventory (tools/inventory.py rules over the level
     // ELFs) is the denominator when its TSV exists: total = every discovered
     // function of the level, matched = those that already have a .c
@@ -3619,31 +4427,22 @@ fn compute_levels(root: &Path, sweep_dir: &str, ver: &str) -> Vec<LevelRow> {
         have_inv = true;
     }
 
-    // one pass over overlay_functions.tsv: per-level totals and matched counts
-    let mut total: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    let mut mat: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    if let Ok(txt) = std::fs::read_to_string(root.join("config").join("overlay_functions.tsv")) {
-        for line in txt.lines() {
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let cols: Vec<&str> = line.split('\t').collect();
-            if cols.len() < 5 {
-                continue;
-            }
-            let base = cols[0].strip_prefix("func_").unwrap_or(cols[0]).to_lowercase();
-            let is_m = matched.contains(&base);
-            for lev in cols[4].split(',') {
-                let lev = lev.trim();
-                if lev.is_empty() {
-                    continue;
+    // no sweep: this disc's own catalogue and match map, the tables progress.py counts from
+    if !have_inv {
+        let fns = repo::level_functions(root, ver);
+        return repo::level_programs(root, ver)
+            .into_iter()
+            .map(|l| {
+                let of = fns.get(&l.copy_of).map(Vec::as_slice).unwrap_or(&[]);
+                LevelRow {
+                    id: format!("L{:02}", l.number),
+                    name: l.dir,
+                    text_size: l.text_size,
+                    total: of.len(),
+                    matched: of.iter().filter(|(_, f)| f.status == "match").count(),
                 }
-                *total.entry(lev.to_string()).or_insert(0) += 1;
-                if is_m {
-                    *mat.entry(lev.to_string()).or_insert(0) += 1;
-                }
-            }
-        }
+            })
+            .collect();
     }
 
     // one row per level listed in overlays.tsv
@@ -3663,20 +4462,35 @@ fn compute_levels(root: &Path, sweep_dir: &str, ver: &str) -> Vec<LevelRow> {
                 id: id.to_string(),
                 name: cols[1].trim().to_string(),
                 text_size,
-                total: if have_inv {
-                    *inv_total.get(id).unwrap_or(&0)
-                } else {
-                    *total.get(id).unwrap_or(&0)
-                },
-                matched: if have_inv {
-                    *inv_mat.get(id).unwrap_or(&0)
-                } else {
-                    *mat.get(id).unwrap_or(&0)
-                },
+                total: *inv_total.get(id).unwrap_or(&0),
+                matched: *inv_mat.get(id).unwrap_or(&0),
             });
         }
     }
     rows
+}
+
+/// One level's functions: the sweep's inventory when it exists, else the repo's own
+/// catalogue for this disc, each function labelled matched / near / asm.
+fn load_level(root: &Path, dir: &str, ver: &str, id: &str) -> Vec<GhidraFn> {
+    let swept = load_sweep(dir, ver, id);
+    if !swept.is_empty() {
+        return swept;
+    }
+    let n: u32 = id.trim_start_matches('L').parse().unwrap_or(0);
+    let program = repo::level_programs(root, ver).iter().find(|l| l.number == n).map_or(n, |l| l.copy_of);
+    repo::level_functions(root, ver)
+        .remove(&program)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(addr, f)| GhidraFn {
+            name: f.name,
+            start: format!("{addr:08X}"),
+            end: format!("{:08X}", addr + f.size),
+            size: f.size as u64,
+            struct_hash: format!("{} · {}", f.area, f.status),
+        })
+        .collect()
 }
 
 /// Load one level's full function inventory. Prefers the repo-proven discovery
@@ -3806,6 +4620,14 @@ fn build_checks(s: &Settings) -> Vec<Check> {
         root.join("config/functions.tsv").is_file(),
         root.display().to_string(),
         "clone OpenRAC/rac4-decomp and point the Repo folder at it",
+    );
+    let plain = root.display().to_string().chars().all(|c| c.is_ascii_alphanumeric() || r"\/:._-+~".contains(c));
+    add(
+        "folder name the compilers accept",
+        root.clone(),
+        plain,
+        root.display().to_string(),
+        r"the PS2 compilers fail when the full path has a space or an accented letter: move the folders to a plain one, such as C:\Rac4",
     );
     let iso = root.join("baserom").join("SCUS_974.65.iso");
     add(
@@ -4058,11 +4880,12 @@ fn is_ghidra_install(p: &Path) -> bool {
 /// The first Ghidra install we can find (one with support\analyzeHeadless),
 /// preferring the known-good 12.x on this machine, then a scan of common spots.
 fn detect_ghidra() -> String {
-    let mut known: Vec<PathBuf> = Vec::new();
+    let names = ["ghidra_12.2_PUBLIC", "ghidra_12.1.2_PUBLIC"];
+    let mut known: Vec<PathBuf> = settings::places().iter().flat_map(|p| names.map(|n| p.join(n))).collect();
     if let Ok(up) = std::env::var("USERPROFILE") {
         let up = Path::new(&up);
         let od = up.join("OneDrive").join("Desktop");
-        for v in ["ghidra_12.2_PUBLIC", "ghidra_12.1.2_PUBLIC"] {
+        for v in names {
             known.push(od.join("ghidra").join(v));
             known.push(od.join(v));
         }
@@ -4127,6 +4950,7 @@ impl eframe::App for App {
                 ui.selectable_value(&mut self.tab, Tab::CCode, "C Code");
                 ui.selectable_value(&mut self.tab, Tab::Upstream, "Upstream");
                 ui.selectable_value(&mut self.tab, Tab::Levels, "Levels");
+                ui.selectable_value(&mut self.tab, Tab::Found, "Found");
                 ui.selectable_value(&mut self.tab, Tab::Try, "Try");
                 ui.selectable_value(&mut self.tab, Tab::Waves, "Waves");
                 ui.selectable_value(&mut self.tab, Tab::Claims, "Claims");
@@ -4159,6 +4983,7 @@ impl eframe::App for App {
             Tab::CCode => self.ccode_tab(ui),
             Tab::Upstream => self.upstream_tab(ui),
             Tab::Levels => self.levels_tab(ui),
+            Tab::Found => self.found_tab(ui),
             Tab::Try => self.try_tab(ui),
             Tab::Waves => self.waves_tab(ui),
             Tab::Claims => self.claims_tab(ui),
@@ -4173,6 +4998,18 @@ impl eframe::App for App {
             Tab::Console => self.console_tab(ui),
         });
         self.last_tab = self.tab;
+        // another disc: its own function list and level counts (once a running scan is done)
+        let other_disc = self.s.version != self.saved.version;
+        if other_disc && self.scan.lock().unwrap().busy {
+            ctx.request_repaint_after(Duration::from_millis(200));
+            return;
+        }
+        if other_disc {
+            self.selected = None;
+            self.page = 0;
+            self.rescan();
+            self.refresh();
+        }
         if self.s != self.saved {
             settings::save(&self.s);
             self.saved = self.s.clone();
