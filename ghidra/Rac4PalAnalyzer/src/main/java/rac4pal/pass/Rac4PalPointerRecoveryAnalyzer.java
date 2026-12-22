@@ -1,132 +1,73 @@
 package rac4pal.pass;
 
 import ghidra.app.services.AbstractAnalyzer;
+import ghidra.app.services.AnalysisPriority;
 import ghidra.app.services.AnalyzerType;
 import ghidra.app.util.importer.MessageLog;
-import ghidra.framework.options.Options;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.address.AddressSetView;
-import ghidra.program.model.listing.Function;
-import ghidra.program.model.listing.FunctionManager;
 import ghidra.program.model.listing.Program;
-import ghidra.program.model.mem.Memory;
 import ghidra.program.model.mem.MemoryBlock;
-import ghidra.program.model.symbol.SourceType;
 import ghidra.util.Msg;
 import ghidra.util.exception.CancelledException;
 import ghidra.util.task.TaskMonitor;
-import java.util.ArrayList;
-import java.util.List;
+import rac4pal.FunctionStarts;
 
 /**
- * Pass 4: split-address / .data handler, vtable and Moby-table recovery.
- *
- * Insomniac's EEGCC stores code pointers in .data/.rodata (handler tables such
- * as 0x21DFC8, switch/vtable arrays, Moby class descriptors pairing an oClass
- * id with Update/Draw/Spawn/Destroy callbacks). This pass walks initialized
- * data blocks in 4-byte steps and, for every word that is 4-byte aligned and
- * lands inside an executable range, creates a function at the target so the
- * hidden state-machine handlers and callbacks become analyzable.
+ * Follows the code pointers in data (handler tables, vtables, Moby class
+ * tables) and creates a function at every target that can only be a start.
+ * Switch tables point into the middle of functions and are left alone.
  */
 public class Rac4PalPointerRecoveryAnalyzer extends AbstractAnalyzer {
 
 	public Rac4PalPointerRecoveryAnalyzer() {
-		super("RAC4 PAL Pointer Recovery",
-			"Recovers .data/.rodata handler, vtable and Moby-table code pointers "
-				+ "into discovered functions.",
+		super("RAC4 Pointer Recovery",
+			"Creates the EE functions that tables in data point to.",
 			AnalyzerType.BYTE_ANALYZER);
-	}
-
-	@Override
-	public boolean getDefaultEnablement(Program program) {
-		return true;
+		setDefaultEnablement(true);
+		setSupportsOneTimeAnalysis();
+		setPriority(AnalysisPriority.DATA_TYPE_PROPOGATION.after());
 	}
 
 	@Override
 	public boolean canAnalyze(Program program) {
-		return true;
+		return FunctionStarts.isEmotionEngine(program);
 	}
 
 	@Override
-	public void registerOptions(Options options, Program program) {
-	}
-
-	@Override
-	public boolean added(Program program, AddressSetView set, TaskMonitor monitor,
-			MessageLog log) throws CancelledException {
-		Memory mem = program.getMemory();
-		FunctionManager fm = program.getFunctionManager();
-
-		// Executable [startOffset,endOffset] ranges to validate pointer targets.
-		List<long[]> exec = new ArrayList<long[]>();
-		for (MemoryBlock b : mem.getBlocks()) {
-			if (b.isExecute()) {
-				exec.add(new long[] { b.getStart().getOffset(), b.getEnd().getOffset() });
-			}
-		}
-		if (exec.isEmpty()) {
-			return true;
-		}
-
-		byte[] buf = new byte[4];
+	public boolean added(Program program, AddressSetView set, TaskMonitor monitor, MessageLog log)
+			throws CancelledException {
+		FunctionStarts starts = new FunctionStarts(program);
 		int created = 0;
-		for (MemoryBlock b : mem.getBlocks()) {
-			if (b.isExecute() || !b.isInitialized()) {
-				continue; // data blocks only
+		for (MemoryBlock block : program.getMemory().getBlocks()) {
+			if (block.isExecute() || !block.isInitialized()) {
+				continue;
 			}
-			Address start = align4(b.getStart());
-			Address end = b.getEnd();
-			for (Address addr = start; addr.compareTo(end) <= 0; addr = addr.add(4)) {
-				int len;
-				try {
-					len = mem.getBytes(addr, buf);
-				} catch (Exception e) {
+			byte[] bytes = new byte[(int) block.getSize()];
+			try {
+				block.getBytes(block.getStart(), bytes);
+			}
+			catch (Exception e) {
+				continue;
+			}
+			for (int i = 0; i + 4 <= bytes.length; i += 4) {
+				if ((i & 0xFFFF) == 0) {
+					monitor.checkCancelled();
+				}
+				long value = (bytes[i] & 0xFFL) | (bytes[i + 1] & 0xFFL) << 8 | (bytes[i + 2] & 0xFFL) << 16 |
+					(bytes[i + 3] & 0xFFL) << 24;
+				if (value == 0 || (value & 7) != 0) {
 					continue;
 				}
-				if (len != 4) {
-					continue;
-				}
-				int val = ((buf[0] & 0xFF) << 24) | ((buf[1] & 0xFF) << 16)
-						| ((buf[2] & 0xFF) << 8) | (buf[3] & 0xFF);
-				if (val <= 0 || (val & 3) != 0) {
-					continue; // not a plausible aligned pointer
-				}
-				long off = val & 0xFFFFFFFFL;
-				if (!inRanges(exec, off)) {
-					continue;
-				}
-				Address target = program.getAddressFactory().getDefaultAddressSpace()
-						.getAddress(off);
-				if (target == null || fm.getFunctionAt(target) != null) {
-					continue;
-				}
-				try {
-					Function f = fm.createFunction(null, target, null,
-							SourceType.ANALYSIS);
-					if (f != null) {
-						created++;
-					}
-				} catch (Exception e) {
-					// invalid target; skip
+				Address target = program.getAddressFactory().getDefaultAddressSpace().getAddress(value);
+				MemoryBlock code = program.getMemory().getBlock(target);
+				if (code != null && code.isExecute() && code.isInitialized() && starts.isStart(target, code) &&
+					starts.create(target, monitor)) {
+					created++;
 				}
 			}
 		}
-		Msg.info(getClass(), "RAC4 PAL Pointer Recovery: recovered " + created
-				+ " .data code-pointer target(s) into functions");
+		Msg.info(this, "RAC4 Pointer Recovery: created " + created + " functions");
 		return true;
-	}
-
-	private boolean inRanges(List<long[]> ranges, long off) {
-		for (long[] r : ranges) {
-			if (off >= r[0] && off <= r[1]) {
-				return true;
-			}
-		}
-		return false;
-	}
-
-	private Address align4(Address a) {
-		long off = a.getOffset() & 3;
-		return off == 0 ? a : a.subtract(off);
 	}
 }

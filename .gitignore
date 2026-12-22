@@ -8,3 +8,7 @@
 ghidra/Rac4PalAnalyzer/.gradle/
 ghidra/Rac4PalAnalyzer/build/
 ghidra/Rac4PalAnalyzer/dist/
+
+__pycache__/
+*.pyc
+
