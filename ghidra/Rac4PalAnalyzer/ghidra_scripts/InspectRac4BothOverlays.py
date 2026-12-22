@@ -7,6 +7,7 @@
 # @runtime PyGhidra
 
 import hashlib
+import json
 import os
 import re
 
@@ -15,11 +16,22 @@ from ghidra.app.decompiler import DecompInterface
 from ghidra.program.model.address import AddressSet
 from ghidra.program.model.symbol import SourceType
 
+
+def workbench():
+    """The Workbench's settings: they hold where this PC keeps the project and the tables."""
+    try:
+        with open(os.path.join(os.environ["APPDATA"], "rac4-workbench", "settings.json"), encoding="utf-8-sig") as f:
+            return json.load(f)
+    except (KeyError, OSError, ValueError):
+        return {}
+
+
 # The list: None reads the Workbench's own check\found.tsv for the open program's disc. Or a path to
 # another found.tsv, or to a text file with lines "<overlay> <address> <size> B <name> ours only".
 REPORT_FILE = None
-SWEEP_DIR = os.path.join(os.path.expanduser("~"), "rac4_iso", "func_inventory")
-OUTPUT_DIR = os.path.join(os.path.expanduser("~"), "Desktop", "rac4_overlay_audit")
+SWEEP_DIR = workbench().get("sweep_dir") or os.path.join(os.path.expanduser("~"), "rac4_iso", "func_inventory")
+REPO = workbench().get("repo") or os.path.join(os.path.expanduser("~"), "Desktop", "ratchet-deadlock-port")
+OUTPUT_DIR = os.path.join(os.path.dirname(os.path.abspath(REPO)), "rac4_overlay_audit")
 
 # Used when there is no list for the program: network code, at the same place in every program.
 TARGET_FUNCS = [(None, a, z, "func_%08X" % a) for a, z in (

@@ -3,9 +3,123 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-pub const DEFAULT_REPO: &str = r"C:\Users\irish\OneDrive\Desktop\ratchet-deadlock-port";
+const REPO_NAME: &str = "ratchet-deadlock-port";
+
+/// Folders above the exe: `<somewhere>\rac4-workbench\bin`, then `rac4-workbench`, then `<somewhere>`.
+fn above_exe() -> Vec<PathBuf> {
+    let exe = std::env::current_exe().unwrap_or_default();
+    exe.ancestors().skip(1).take(5).filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf).collect()
+}
+
+fn home() -> PathBuf {
+    std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Where the project's folders may be: beside the Workbench first, then on this user's Desktop.
+pub fn places() -> Vec<PathBuf> {
+    let mut all = above_exe();
+    all.push(home().join("Desktop"));
+    all.push(home().join("OneDrive").join("Desktop"));
+    all
+}
+
+pub fn default_repo() -> PathBuf {
+    let found = places().into_iter().map(|p| p.join(REPO_NAME)).find(|p| p.join("tools").is_dir());
+    found.unwrap_or_else(|| home().join("Desktop").join(REPO_NAME))
+}
+
+/// The Python, Git and Java that setup.ps1 puts in `rac4-workbench\runtime`; None in a plain checkout.
+pub fn runtime() -> Option<PathBuf> {
+    above_exe().into_iter().map(|p| p.join("runtime")).find(|p| p.join("Python312").join("python.exe").is_file())
+}
+
+/// Git Bash: the bundled one, else an installed Git for Windows.
+pub fn default_bash() -> String {
+    let mut roots: Vec<PathBuf> = runtime().into_iter().collect();
+    for (var, sub) in [("ProgramFiles", ""), ("ProgramW6432", ""), ("LOCALAPPDATA", "Programs")] {
+        if let Some(v) = std::env::var_os(var) {
+            roots.push(PathBuf::from(v).join(sub));
+        }
+    }
+    let found = roots.into_iter().map(|r| r.join("Git").join("bin").join("bash.exe")).find(|p| p.is_file());
+    found.map(|p| p.display().to_string()).unwrap_or_else(|| r"C:\Program Files\Git\bin\bash.exe".to_string())
+}
+
+/// Folder of the optional recompiler projects, if this PC has them.
+pub fn recompilers() -> Option<PathBuf> {
+    let tails = [Path::new("recompilers").to_path_buf(), Path::new("strata-ai").join("recompilers")];
+    places().into_iter().flat_map(|p| tails.clone().map(|t| p.join(t))).find(|p| p.is_dir())
+}
+
+/// Let everything the Workbench starts find the bundled Git, Java and Python, and point the
+/// project's venv at that Python. Paths are worked out at each start, so the folders can be moved.
+pub fn use_runtime(s: &Settings) {
+    let Some(rt) = runtime() else { return };
+    let java = std::fs::read_dir(&rt).ok().and_then(|d| {
+        d.flatten().map(|e| e.path()).find(|p| p.join("bin").join("java.exe").is_file())
+    });
+    let git = rt.join("Git");
+    let mut path = vec![git.join("bin"), git.join("cmd"), git.join("usr").join("bin"), rt.join("Python312")];
+    if let Some(j) = java {
+        path.push(j.join("bin"));
+        std::env::set_var("JAVA_HOME", &j);
+    }
+    path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+    if let Ok(p) = std::env::join_paths(path) {
+        std::env::set_var("PATH", p);
+    }
+    repair_venv(&repo(s).join("venv").join("pyvenv.cfg"), &rt.join("Python312"));
+}
+
+/// A venv remembers the full path of its Python; when that is gone, use the bundled one.
+fn repair_venv(cfg: &Path, python: &Path) {
+    let Ok(text) = std::fs::read_to_string(cfg) else { return };
+    let home = text.lines().find_map(|l| l.split_once('=').filter(|(k, _)| k.trim() == "home")).map(|(_, v)| v.trim().to_string());
+    if home.is_some_and(|h| Path::new(&h).join("python.exe").is_file()) {
+        return;
+    }
+    let p = python.display();
+    let _ = std::fs::write(cfg, format!("home = {p}\r\ninclude-system-site-packages = false\r\nversion = 3.12.10\r\nexecutable = {p}\\python.exe\r\n"));
+}
+
+/// Settings can come from another PC, or from before the folders were moved. A saved path that is
+/// gone is looked up in the project folder found now; failing that it goes back to the default.
+pub fn repair(s: &mut Settings) {
+    let old = s.repo.trim_end_matches(['\\', '/']).to_string();
+    if !Path::new(&old).join("tools").is_dir() {
+        let now = default_repo();
+        if now.is_dir() || old.is_empty() {
+            s.repo = now.display().to_string();
+        }
+    }
+    let now = s.repo.clone();
+    let moved = |p: &str| -> Option<String> {
+        if p.is_empty() || !Path::new(p).is_absolute() || Path::new(p).exists() {
+            return Some(p.to_string());
+        }
+        let rest = Path::new(p).strip_prefix(&old).ok()?;
+        let there = Path::new(&now).join(rest);
+        there.exists().then(|| there.display().to_string())
+    };
+    for p in [&mut s.game_dir, &mut s.game_selected, &mut s.ghidra_elf, &mut s.overlays, &mut s.ghidra_dir] {
+        *p = moved(p).unwrap_or_default();
+    }
+    if !Path::new(&s.bash).is_file() {
+        s.bash = default_bash();
+    }
+    if !Path::new(&s.sweep_dir).is_dir() {
+        s.sweep_dir = default_sweep_dir();
+    }
+    // the log folder is made when needed, so only one under a folder that is gone is wrong
+    if !s.log_dir.is_empty() && !Path::new(&s.log_dir).ancestors().skip(1).take(2).any(Path::is_dir) {
+        s.log_dir = String::new();
+    }
+    for w in s.tool_sw.values_mut() {
+        w.value = moved(&w.value).unwrap_or_default();
+    }
+}
 
 /// One switch in the tools panel: an on/off state plus an optional value
 /// (the chosen option, a path, a number). Kirikae-style.
@@ -65,8 +179,9 @@ pub struct Settings {
     pub ghidra_dir: String,
     /// the ELF the Ghidra panel analyses; "" = <repo>\baserom\<version>\main.elf
     pub ghidra_elf: String,
-    /// folder with the Ghidra sweep's clean per-level inventories
-    /// (functions_<nn>_<name>.clean.tsv); the Levels tab lists them per level
+    /// folder of the bulk Ghidra tables, <version>/functions_<program>.tsv; older
+    /// sweeps' inventories (functions_<nn>_<name>.clean.tsv) right in it are listed
+    /// per level on the Levels tab
     pub sweep_dir: String,
 }
 
@@ -74,9 +189,9 @@ impl Default for Settings {
     fn default() -> Self {
         let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
         Settings {
-            repo: DEFAULT_REPO.to_string(),
+            repo: default_repo().display().to_string(),
             python: "python".to_string(),
-            bash: r"C:\Program Files\Git\bin\bash.exe".to_string(),
+            bash: default_bash(),
             owner: "strata".to_string(),
             overlays: String::new(),
             jobs: 8,
@@ -97,9 +212,17 @@ impl Default for Settings {
             tool_sw: HashMap::new(),
             ghidra_dir: String::new(),
             ghidra_elf: String::new(),
-            sweep_dir: r"C:\Users\irish\rac4_iso\func_inventory".to_string(),
+            sweep_dir: default_sweep_dir(),
         }
     }
+}
+
+/// Where the bulk Ghidra analysis puts its tables: beside the Workbench when they are there, else
+/// under the user's own folder.
+pub fn default_sweep_dir() -> String {
+    let tables = Path::new("rac4_iso").join("func_inventory");
+    let found = places().into_iter().map(|p| p.join(&tables)).find(|p| p.is_dir());
+    found.unwrap_or_else(|| home().join(&tables)).display().to_string()
 }
 
 pub fn settings_path() -> PathBuf {
@@ -108,10 +231,12 @@ pub fn settings_path() -> PathBuf {
 }
 
 pub fn load() -> Settings {
-    std::fs::read_to_string(settings_path())
+    let mut s: Settings = std::fs::read_to_string(settings_path())
         .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_else(Settings::default)
+        .and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok())
+        .unwrap_or_default();
+    repair(&mut s);
+    s
 }
 
 pub fn save(s: &Settings) {
@@ -134,7 +259,7 @@ pub fn python_for(s: &Settings) -> PathBuf {
 }
 
 pub fn repo(s: &Settings) -> PathBuf {
-    PathBuf::from(if s.repo.is_empty() { DEFAULT_REPO } else { &s.repo })
+    if s.repo.is_empty() { default_repo() } else { PathBuf::from(&s.repo) }
 }
 
 pub fn log_dir(s: &Settings) -> PathBuf {

@@ -67,7 +67,7 @@ fn rows(path: &Path) -> Vec<Vec<String>> {
 }
 
 fn hex(s: &str) -> u32 {
-    u32::from_str_radix(s, 16).unwrap_or(0)
+    u32::from_str_radix(s.trim_start_matches("0x"), 16).unwrap_or(0)
 }
 
 fn num(s: &str) -> u64 {
@@ -99,199 +99,310 @@ pub fn level_dirs(root: &Path, version: &str) -> Vec<String> {
         .collect()
 }
 
-/// The source file a new definition of this function goes in, as tools/layout.py does.
-pub fn src_path(name: &str, area: &str, addr: u32) -> String {
+/// The source file a new definition of this function goes in, as tools/layout.py does
+/// (C written against PAL lives under src/pal/, named by its PAL address).
+pub fn src_path(name: &str, area: &str, addr: u32, version: &str) -> String {
+    let base = if version == "pal" { "src/pal" } else { "src" };
     if let Some(l) = name.strip_prefix("func_L") {
-        let nn = &l[..2];
-        let addr_part = &l[3..];
-        if area == "shared" {
-            format!("src/overlays/shared/L{nn}_{addr_part}.c")
-        } else {
-            format!("src/overlays/{area}/L{nn}_{addr_part}.c")
-        }
+        format!("{base}/overlays/{area}/L{l}.c")
+    } else if let Some(l) = name.strip_prefix("func_FB_") {
+        format!("{base}/frontbin/FB_{l}.c")
     } else {
-        format!("src/{area}/{addr:08X}.c")
+        format!("{base}/{area}/{addr:08X}.c")
     }
 }
 
-pub fn area_of(addr: u32, seg: &str, cls: &str, levels: &str, libm: &[u32]) -> String {
-    if cls == "level" {
-        let first = levels.split(',').next().unwrap_or("L00");
-        let dir = first.split('_').nth(1).unwrap_or("level");
-        return format!("l{}_{dir}", &first[1..]);
-    }
-    if cls == "common" {
-        return "shared".to_string();
-    }
-    if addr >= LIBGCC_START && addr < LIBGCC_END {
-        return "libgcc".to_string();
-    }
-    if libm.contains(&addr) {
-        return "libm".to_string();
-    }
-    match seg {
-        "core_text" => "core".to_string(),
-        "net_text" => "net".to_string(),
-        _ => "game".to_string(),
+/// The file that holds this function's C (or its near miss); where new C would go if none.
+pub fn src_file(r: &FnRow, version: &str) -> String {
+    if r.src.is_empty() {
+        src_path(&r.name, &r.area, r.addr, version)
+    } else {
+        r.src.clone()
     }
 }
 
-/// Every function: the executable's list plus the level overlay list (a shared overlay
-/// function appears once), merged with the match map, src/, claims and try runs.
-pub fn scan(root: &Path, version: &str) -> Vec<FnRow> {
-    let libm = libm_addrs(root);
-    let mut by_name: HashMap<String, FnRow> = HashMap::new();
+/// (program, section, address) of a function on one disc, as map.tsv spells it.
+type Place = (String, String, u32);
 
-    for r in rows(&root.join("config").join("functions.tsv")) {
+/// One disc's catalogue: each distinct function once, counted as tools/progress.py counts
+/// (so `fns.len()` is the report's total_functions), and which function is at each place.
+pub struct Catalogue {
+    pub fns: Vec<FnRow>,
+    at: HashMap<Place, usize>,
+}
+
+/// Read config/<version>/: inventory.tsv (main image, frontbin), frontend_pairs.tsv
+/// (frontbin's copies of the menus) and functions.tsv (every distinct level function).
+pub fn catalogue(root: &Path, version: &str) -> Catalogue {
+    let cfg = root.join("config").join(version);
+    let mut c = Catalogue { fns: Vec::new(), at: HashMap::new() };
+    let mut by_name: HashMap<String, usize> = HashMap::new();
+    let pairs: HashMap<String, String> = rows(&cfg.join("frontend_pairs.tsv"))
+        .into_iter()
+        .filter(|r| r.len() >= 2)
+        .map(|r| (r[0].clone(), r[1].clone()))
+        .collect();
+    let mut copies: Vec<(Place, String)> = Vec::new();
+    let mut add = |c: &mut Catalogue, name: &str, addr: u32, size: u32, area: String, cls: &str, levels: String| {
+        c.fns.push(FnRow {
+            name: name.to_string(),
+            addr,
+            size,
+            area,
+            cls: cls.to_string(),
+            levels,
+            status: "asm".to_string(),
+            closeness: 0.0,
+            src: String::new(),
+            defined: false,
+            claim: String::new(),
+            best: String::new(),
+            runs: 0,
+            asm: false,
+        });
+        by_name.insert(name.to_string(), c.fns.len() - 1);
+        c.fns.len() - 1
+    };
+    for r in rows(&cfg.join("inventory.tsv")) {
         if r.len() < 4 {
             continue;
         }
-        let area = area_of(hex(&r[1]), &r[3], "", "", &libm);
-        by_name.insert(
-            r[0].clone(),
-            FnRow {
-                name: r[0].clone(),
-                addr: hex(&r[1]),
-                size: hex(&r[2]),
-                area,
-                cls: String::new(),
-                levels: String::new(),
-                status: String::new(),
-                closeness: 0.0,
-                src: String::new(),
-                defined: false,
-                claim: String::new(),
-                best: String::new(),
-                runs: 0,
-                asm: false,
-            },
-        );
-    }
-    for r in rows(&root.join("config").join("overlay_functions.tsv")) {
-        if r.len() < 5 {
+        let frontbin = r[0] == "frontbin";
+        let addr = hex(&r[2]);
+        let name = if frontbin { format!("func_FB_{addr:08X}") } else { format!("func_{addr:08X}") };
+        let place = (r[0].clone(), r[1].clone(), addr);
+        if let Some(main) = pairs.get(&name) {
+            copies.push((place, main.clone()));
             continue;
         }
-        // class `main`: an overlay function identical to a resident one, matched under
-        // its resident name; listing it twice would count the function twice.
-        if r[3] == "main" {
+        let area = match (frontbin, r[1].as_str()) {
+            (true, _) => "frontbin",
+            (_, "core.text") => "core",
+            (_, "net.text") => "net",
+            _ => "game",
+        };
+        let i = add(&mut c, &name, addr, r[3].parse().unwrap_or(0), area.to_string(), "", String::new());
+        c.at.insert(place, i);
+    }
+    let dirs: HashMap<u32, String> = level_programs(root, version).into_iter().map(|l| (l.number, l.dir)).collect();
+    for r in rows(&cfg.join("functions.tsv")) {
+        if r.len() < 7 {
             continue;
         }
-        let area = area_of(hex(&r[1]), "text", &r[3], &r[4], &libm);
-        by_name.insert(
-            r[0].clone(),
-            FnRow {
-                name: r[0].clone(),
-                addr: hex(&r[1]),
-                size: hex(&r[2]),
-                area,
-                cls: r[3].clone(),
-                levels: r[4].clone(),
-                status: String::new(),
-                closeness: 0.0,
-                src: String::new(),
-                defined: false,
-                claim: String::new(),
-                best: String::new(),
-                runs: 0,
-                asm: false,
-            },
-        );
+        let places: Vec<(u32, u32)> = r[6]
+            .split(',')
+            .filter_map(|p| p.split_once(':'))
+            .map(|(l, a)| (l.parse().unwrap_or(0), hex(a)))
+            .collect();
+        let place = |&(l, a): &(u32, u32)| (format!("level_{l:02}"), ".text".to_string(), a);
+        if r[1] != "shared" && r[1] != "level" {
+            // the resident menus' code linked into a level: the main image's function
+            copies.extend(places.iter().map(|p| (place(p), r[0].clone())));
+            continue;
+        }
+        let Some(&(first, addr)) = places.first() else { continue };
+        let (area, cls) = if r[1] == "shared" {
+            ("shared".to_string(), "common")
+        } else {
+            (format!("l{}", dirs.get(&first).cloned().unwrap_or_else(|| format!("{first:02}"))), "level")
+        };
+        let levels = places.iter().map(|(l, _)| format!("L{l:02}")).collect::<Vec<_>>().join(",");
+        let i = add(&mut c, &r[0], addr, r[2].parse().unwrap_or(0), area, cls, levels);
+        for p in &places {
+            c.at.insert(place(p), i);
+        }
     }
+    for (place, name) in copies {
+        // a level copy can name a frontbin function that is itself the main image's
+        let name = pairs.get(&name).unwrap_or(&name);
+        if let Some(&i) = by_name.get(name) {
+            c.at.insert(place, i);
+        }
+    }
+    c
+}
 
-    // the match map: status, closeness, source file
+/// A catalogue function's status from config/<version>/map.tsv: `match` (its C builds to this
+/// disc's bytes), `near` (a near miss) or `asm` (no C yet). Returns source name -> function.
+fn apply_map(root: &Path, version: &str, c: &mut Catalogue) -> HashMap<String, usize> {
+    let libm = libm_addrs(root);
+    let mut by_source = HashMap::new();
+    let mut gcc: Vec<u32> = Vec::new();
     for r in rows(&root.join("config").join(version).join("map.tsv")) {
-        if r.len() < 6 {
+        if r.len() < 6 || (r[2] != "match" && r[2] != "near") {
             continue;
         }
-        if let Some(row) = by_name.get_mut(&r[0]) {
-            row.status = r[2].clone();
-            row.src = r[1].clone();
-            row.closeness = r[5].parse().unwrap_or(0.0);
-            row.defined = r[2] == "match";
+        for p in r[4].split(',') {
+            let f: Vec<&str> = p.split(':').collect();
+            if f.len() < 4 {
+                continue;
+            }
+            let Some(&i) = c.at.get(&(f[0].to_string(), f[1].to_string(), hex(f[2]))) else { continue };
+            by_source.entry(r[0].clone()).or_insert(i);
+            let row = &mut c.fns[i];
+            if r[2] == "match" {
+                if row.status != "match" {
+                    row.src = r[1].clone();
+                }
+                row.status = "match".to_string();
+                row.closeness = 100.0;
+                row.defined = true;
+                // libgcc and libm are known by their US addresses
+                if !r[1].starts_with("src/pal/") && r[0].len() == 13 {
+                    let us = hex(&r[0][5..]);
+                    if (LIBGCC_START..LIBGCC_END).contains(&us) {
+                        row.area = "libgcc".to_string();
+                        gcc.push(row.addr);
+                    } else if libm.contains(&us) {
+                        row.area = "libm".to_string();
+                    }
+                }
+            } else if row.status != "match" {
+                let close = r[5].parse().unwrap_or(0.0);
+                if row.status != "near" || close > row.closeness {
+                    row.src = r[1].clone();
+                    row.closeness = close;
+                }
+                row.status = "near".to_string();
+            }
         }
     }
+    if let (Some(&lo), Some(&hi)) = (gcc.iter().min(), gcc.iter().max()) {
+        for row in c.fns.iter_mut().filter(|r| r.area == "core" && (lo..=hi).contains(&r.addr)) {
+            row.area = "libgcc".to_string();
+        }
+    }
+    by_source
+}
 
-    // src/ definitions, so the tool sees what is in the tree even when map.tsv is stale
-    for p in walk_c(&root.join("src")) {
-        if let Ok(text) = std::fs::read_to_string(&p) {
-            for name in definitions(&text) {
-                if let Some(row) = by_name.get_mut(&name) {
-                    row.defined = true;
-                    row.src = p
-                        .strip_prefix(root)
-                        .unwrap_or(&p)
-                        .display()
-                        .to_string()
-                        .replace('\\', "/");
-                    if row.status.is_empty() {
-                        row.status = "match".to_string();
-                    }
+/// Every function of one disc (see `catalogue`) with its match status, claims and try runs.
+pub fn scan(root: &Path, version: &str) -> Vec<FnRow> {
+    let mut c = catalogue(root, version);
+    let by_source = apply_map(root, version, &mut c);
+
+    // A name used by src/, build/claims and build/try: a source name of the map, else the
+    // address it spells on this disc.
+    let find = |c: &Catalogue, name: &str| -> Option<usize> {
+        if let Some(&i) = by_source.get(name) {
+            return Some(i);
+        }
+        let core = name.strip_suffix("__pal").unwrap_or(name).strip_prefix("func_")?;
+        let (progs, addr): (Vec<(String, &str)>, &str) = if let Some(a) = core.strip_prefix("FB_") {
+            (vec![("frontbin".to_string(), ".text")], a)
+        } else if let Some((l, a)) = core.strip_prefix('L').and_then(|x| x.split_once('_')) {
+            (vec![(format!("level_{l}"), ".text")], a)
+        } else {
+            (["core.text", "net.text", ".text"].map(|s| ("main".to_string(), s)).to_vec(), core)
+        };
+        progs.into_iter().find_map(|(p, s)| c.at.get(&(p, s.to_string(), hex(addr))).copied())
+    };
+
+    // C in the tree that the map does not list yet: shown as `unmapped`, never as a match
+    let pal_tree = root.join("src").join("pal");
+    for p in walk_c(&if version == "pal" { pal_tree.clone() } else { root.join("src") }) {
+        if version != "pal" && p.starts_with(&pal_tree) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&p) else { continue };
+        for name in definitions(&text) {
+            if let Some(i) = find(&c, &name) {
+                let row = &mut c.fns[i];
+                row.defined = true;
+                if row.status != "match" {
+                    row.status = "unmapped".to_string();
+                    row.src = p.strip_prefix(root).unwrap_or(&p).display().to_string().replace('\\', "/");
                 }
             }
         }
     }
 
     // claims
-    let claims = root.join("build").join("claims");
-    if let Ok(rd) = std::fs::read_dir(&claims) {
+    if let Ok(rd) = std::fs::read_dir(root.join("build").join("claims")) {
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
-            if !name.starts_with("func_") {
-                continue;
-            }
-            let owner = std::fs::read_to_string(e.path())
-                .ok()
-                .and_then(|t| t.split_whitespace().next().map(|s| s.to_string()))
-                .unwrap_or_default();
-            if let Some(row) = by_name.get_mut(&name) {
-                row.claim = owner;
+            if let Some(i) = find(&c, &name) {
+                c.fns[i].claim = std::fs::read_to_string(e.path())
+                    .ok()
+                    .and_then(|t| t.split_whitespace().next().map(|s| s.to_string()))
+                    .unwrap_or_default();
             }
         }
     }
 
-    // try folders: best logged verdict, runs used, assembly present
-    let try_dir = root.join("build").join("try");
-    if let Ok(rd) = std::fs::read_dir(&try_dir) {
+    // try folders: best logged verdict, runs used
+    if let Ok(rd) = std::fs::read_dir(root.join("build").join("try")) {
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
-            if !name.starts_with("func_") {
-                continue;
-            }
-            let (best, runs) = best_logged(&e.path());
-            if let Some(row) = by_name.get_mut(&name) {
-                row.best = best;
-                row.runs = runs;
+            if let Some(i) = find(&c, &name) {
+                let (best, runs) = best_logged(&e.path());
+                if runs > 0 {
+                    c.fns[i].best = best;
+                    c.fns[i].runs = runs;
+                }
             }
         }
     }
 
-    // assembly present (setup_asm.sh has run for this function's segment)
-    let asm_root = root.join("asm");
-    for row in by_name.values_mut() {
-        row.asm = asm_exists(&asm_root, row);
+    // assembly present (tools/asm_programs.py has written this disc's programs)
+    let mut asm = std::collections::HashSet::new();
+    if let Ok(programs) = std::fs::read_dir(root.join("asm").join(version)) {
+        for prog in programs.flatten() {
+            for sec in ["core_text", "net_text", "text"] {
+                if let Ok(rd) = std::fs::read_dir(prog.path().join(sec)) {
+                    asm.extend(rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()));
+                }
+            }
+        }
+    }
+    for row in &mut c.fns {
+        row.asm = asm.contains(&format!("{}.s", row.name));
     }
 
-    let mut out: Vec<FnRow> = by_name.into_values().collect();
-    out.sort_by(|a, b| a.name.cmp(&b.name));
-    out
+    c.fns.sort_by(|a, b| a.name.cmp(&b.name));
+    c.fns
 }
 
-fn asm_exists(asm_root: &Path, row: &FnRow) -> bool {
-    if row.cls == "level" || row.cls == "common" {
-        let level = row.levels.split(',').next().unwrap_or("");
-        asm_root.join("overlays").join(level).join("nonmatchings").join(format!("{}.s", row.name)).is_file()
-    } else {
-        // splat writes one directory per segment under asm/nonmatchings
-        std::fs::read_dir(asm_root.join("nonmatchings"))
-            .ok()
-            .map(|rd| {
-                rd.flatten().any(|e| {
-                    e.file_name().to_string_lossy().starts_with("func_")
-                        && e.path().join(format!("{}.s", row.name)).is_file()
-                })
-            })
-            .unwrap_or(false)
+/// A level program of config/<version>/levels.tsv; `copy_of` is the lowest-numbered level
+/// with the same program (the catalogue lists only that one).
+pub struct LevelProgram {
+    pub number: u32,
+    pub dir: String,
+    pub text_size: u64,
+    pub copy_of: u32,
+}
+
+pub fn level_programs(root: &Path, version: &str) -> Vec<LevelProgram> {
+    rows(&root.join("config").join(version).join("levels.tsv"))
+        .iter()
+        .filter(|r| r.len() >= 8)
+        .map(|r| LevelProgram {
+            number: r[0].parse().unwrap_or(0),
+            dir: r[1].clone(),
+            text_size: r[6]
+                .split(',')
+                .find_map(|s| s.strip_prefix(".text:"))
+                .and_then(|s| s.split(':').nth(1))
+                .map(|s| hex(s) as u64)
+                .unwrap_or(0),
+            copy_of: r[7].parse().unwrap_or(0),
+        })
+        .collect()
+}
+
+/// Every function each distinct level program carries: (address there, function).
+pub fn level_functions(root: &Path, version: &str) -> HashMap<u32, Vec<(u32, FnRow)>> {
+    let mut c = catalogue(root, version);
+    apply_map(root, version, &mut c);
+    let mut out: HashMap<u32, Vec<(u32, FnRow)>> = HashMap::new();
+    for ((prog, _, addr), &i) in &c.at {
+        if let Some(n) = prog.strip_prefix("level_").and_then(|n| n.parse().ok()) {
+            out.entry(n).or_default().push((*addr, c.fns[i].clone()));
+        }
     }
+    for v in out.values_mut() {
+        v.sort_by_key(|f| f.0);
+    }
+    out
 }
 
 pub fn best_logged(work: &Path) -> (String, usize) {
@@ -330,26 +441,26 @@ pub fn best_logged(work: &Path) -> (String, usize) {
     (best, runs)
 }
 
-/// Every function a C file defines, the way tools/layout.py recognises them:
-/// `func_XXXXXXXX`, `func_LNN_XXXXXXXX`, `func_FB_XXXXXXXX`, with a PAL suffix.
+/// Every function a C file defines: a line that starts at the margin, holds `func_...(` and
+/// opens a body. Names: func_XXXXXXXX, func_LNN_XXXXXXXX, func_FB_XXXXXXXX (or __pal).
 fn definitions(text: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for line in text.lines() {
-        let t = line.trim_start();
-        if t.starts_with("extern") || t.starts_with("static inline") || t.starts_with('#') {
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        let rest = &text[at..];
+        at += line.len();
+        if !line.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            || line.starts_with("extern")
+            || line.starts_with("static inline")
+            || line.starts_with("typedef")
+            // a prototype, on one line or several, reaches `;` before any `{`
+            || rest.find(['{', ';']).is_none_or(|i| rest.as_bytes()[i] == b';')
+        {
             continue;
         }
-        let i = match t.find("func_") {
-            Some(i) => i,
-            None => continue,
-        };
-        let rest = &t[i..];
-        let name: String = rest.chars().take_while(|c| *c != '(').collect();
-        if !name.ends_with(')') {
-            continue;
-        }
-        let name = name.trim_end_matches(')');
-        if is_func_name(name) && !t.ends_with(';') {
+        let Some((head, _)) = line.split_once('(') else { continue };
+        let name = head.trim_end().rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or("");
+        if is_func_name(name) {
             out.push(name.to_string());
         }
     }
@@ -357,23 +468,15 @@ fn definitions(text: &str) -> Vec<String> {
 }
 
 fn is_func_name(s: &str) -> bool {
-    let core = s.strip_suffix("__pal").unwrap_or(s);
-    let after = match core.strip_prefix("func_") {
-        Some(a) => a,
-        None => return false,
+    let Some(core) = s.strip_suffix("__pal").unwrap_or(s).strip_prefix("func_") else {
+        return false;
     };
-    let hex_part = match after.strip_prefix("L") {
-        // LNN_XXXXXXXX
-        Some(a) if a.len() == 11 && a.as_bytes()[0..2].iter().all(|c| c.is_ascii_digit()) && a.as_bytes()[2] == b'_' => &a[3..],
-        _ => return false,
+    let addr = match core.split_once('_') {
+        Some((p, a)) if p == "FB" || (p.len() == 3 && p.starts_with('L') && p[1..].bytes().all(|c| c.is_ascii_digit())) => a,
+        Some(_) => return false,
+        None => core,
     };
-    // allow the FB_ prefix too
-    let hex_part = match hex_part.strip_prefix("FB_") {
-        Some(h) => h,
-        None if hex_part.len() == 8 => hex_part,
-        None => return false,
-    };
-    hex_part.len() == 8 && hex_part.chars().all(|c| c.is_ascii_hexdigit())
+    addr.len() == 8 && addr.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
 fn walk_c(dir: &Path) -> Vec<PathBuf> {
@@ -532,5 +635,47 @@ pub fn fmt_bytes(n: u64) -> String {
         n if n >= 1 << 20 => format!("{:.1} MB", n as f64 / (1u64 << 20) as f64),
         n if n >= 1 << 10 => format!("{:.1} KB", n as f64 / 1024.0),
         n => format!("{n} B"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_definitions_only() {
+        let c = "extern void func_00100000(s32);\nvoid func_00100008(s32 a) {\n    func_00100010(a);\n}\n\
+                 s32 func_L01_00200000__pal(void)\n{\nvoid *func_FB_00300000(\n    s32 a) {\nint func_00400000(int);\nint func_00500000(\n    int);\nint x() {\n";
+        assert_eq!(definitions(c), ["func_00100008", "func_L01_00200000__pal", "func_FB_00300000"]);
+    }
+
+    /// The Functions tab must count what progress.py counts. Needs the port checkout, so it is
+    /// run by hand: RAC4_REPO=<checkout> cargo test --release -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn scan_agrees_with_the_report() {
+        let root = PathBuf::from(std::env::var("RAC4_REPO").unwrap());
+        for (version, report) in [("us", "progress/report.json"), ("pal", "progress/pal/report.json")] {
+            let rep = parse_report(&root.join(report)).unwrap();
+            let all = scan(&root, version);
+            let count = |s: &str| all.iter().filter(|r| r.status == s).count();
+            println!("{version}: {} functions, match {}, near {}, asm {}, unmapped {}, with asm file {}",
+                all.len(), count("match"), count("near"), count("asm"), count("unmapped"), all.iter().filter(|r| r.asm).count());
+            for r in all.iter().filter(|r| r.status == "unmapped").take(8) {
+                println!("  unmapped {} {}", r.name, r.src);
+            }
+            assert_eq!(all.len() as u64, rep.overall.total_functions);
+            assert_eq!(count("match") as u64, rep.overall.matched_functions);
+            assert_eq!(all.iter().map(|r| r.size as u64).sum::<u64>(), rep.overall.total_code);
+            for (area, cat) in [("core", "Engine core (core.text)"), ("libgcc", "libgcc"), ("libm", "libm"),
+                ("net", "Network (net.text)"), ("game", "Resident menus (.text)"), ("frontbin", "frontbin's own code"), ("shared", "Shared level code")] {
+                let m = rep.categories.iter().find(|c| c.name == cat).unwrap();
+                let here: Vec<_> = all.iter().filter(|r| r.area == area).collect();
+                assert_eq!((here.len() as u64, here.iter().filter(|r| r.status == "match").count() as u64),
+                    (m.total_functions, m.matched_functions), "{version} {area}");
+            }
+            let missing = all.iter().filter(|r| !r.src.is_empty() && !root.join(&r.src).is_file()).count();
+            assert_eq!(missing, 0);
+        }
     }
 }

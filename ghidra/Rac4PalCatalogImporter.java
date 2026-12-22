@@ -21,8 +21,16 @@ import java.util.regex.Pattern;
 public class Rac4PalCatalogImporter extends GhidraScript {
     @Override
     public void run() throws Exception {
-        String mapTsv = "C:\\Users\\irish\\OneDrive\\Desktop\\ratchet-deadlock-port\\config\\pal\\map.tsv";
-        String sndCat = "C:\\Users\\irish\\Desktop\\strata-ai\\refs\\shared_989snd_rac4_catalog.tsv";
+        String repo = System.getenv("RAC4_REPO");
+        if (repo == null || repo.isEmpty()) {
+            repo = System.getProperty("user.home") + "/Desktop/ratchet-deadlock-port";
+        }
+        if (!new java.io.File(repo, "config").isDirectory()) {
+            repo = askDirectory("Choose the ratchet-deadlock-port folder", "Use").getPath();
+        }
+        String mapTsv = repo + "/config/pal/map.tsv";
+        String sndCat = new java.io.File(sourceFile.getParentFile().getFile(false),
+                "shared_989snd_rac4_catalog.tsv").getPath();
         AddressSpace ds = currentProgram.getAddressFactory().getDefaultAddressSpace();
         FunctionManager fm = currentProgram.getFunctionManager();
         Pattern mainRe = Pattern.compile("main:[A-Za-z_.]+:([0-9A-Fa-f]{8}):");
