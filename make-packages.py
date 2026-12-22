@@ -4,6 +4,8 @@
     python make-packages.py <shared folder>/packages            # all but the ones that rarely change
     python make-packages.py <shared folder>/packages 5 8        # only these numbers
 
+update-setup.py runs this with RAC4_PACK_WORKBENCH naming a clean copy of the commit for package 1.
+
 Needs 7-Zip. Everything is read from the folders beside this one; a package is written under
 another name first and takes its place only once it is complete and its files read back well.
 The runtime (8) and the Ghidra add-ons (9) come from this PC's own installs and are not made here.
@@ -47,6 +49,8 @@ def seven_zip():
 
 def make(number, out, exe):
     name, start, what, level, skip = PACKAGES[number]
+    if number == 1:
+        start = Path(os.environ.get("RAC4_PACK_WORKBENCH") or start)
     new = out / f"{name}.zip.new"
     new.unlink(missing_ok=True)
     cmd = [exe, "a", "-tzip", f"-mx{level}", "-mmt=3", "-ssw", "-bso0", "-bsp0", str(new), *what,

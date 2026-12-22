@@ -1,5 +1,9 @@
 RAC4 WORKBENCH - SETUP FOR ANOTHER PC
 
+Got this from GitHub? The packages are not there, because they hold game files. Copy
+the packages folder from the shared drive into this one first. CHANGES.md says which
+Workbench this setup installs and what is new in it.
+
 1. On the other PC, open this folder and double-click SETUP.cmd.
 2. Wait. It unpacks several hundred thousand small files, so it takes a while.
 3. Start "Rac4 Workbench" from the shortcut on the Desktop.
