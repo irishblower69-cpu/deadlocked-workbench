@@ -1759,6 +1759,79 @@ impl App {
         if ui.button("Re-detect").clicked() {
             self.deps_cache = Some(Self::detect_deps());
         }
+        if ui.button("Auto-install missing dependencies").clicked() {
+            let missing: Vec<&'static str> = {
+                let mut m = Vec::new();
+                let present = |exe: &str, args: &[&str]| -> bool {
+                    std::process::Command::new(exe)
+                        .args(args)
+                        .output()
+                        .map(|o| o.status.success())
+                        .unwrap_or(false)
+                };
+                if !present("git", &["--version"]) {
+                    m.push("git");
+                }
+                if !present("cmake", &["--version"]) {
+                    m.push("cmake");
+                }
+                if !present("cargo", &["--version"]) || !present("rustc", &["--version"]) {
+                    m.push("rust");
+                }
+                if !present("python", &["--version"]) {
+                    m.push("python");
+                }
+                if !present("wsl", &["-l", "-q"]) {
+                    m.push("wsl");
+                }
+                m
+            };
+            if missing.is_empty() {
+                jobs::note(
+                    &self.log,
+                    "deps: all build prerequisites already present — nothing to install.",
+                );
+            } else {
+                jobs::note(
+                    &self.log,
+                    format!("deps: installing missing via winget: {}", missing.join(", ")),
+                );
+                let ids: [(&str, &str); 5] = [
+                    ("git", "Git.Git"),
+                    ("cmake", "Kitware.CMake"),
+                    ("rust", "Rustlang.Rustup"),
+                    ("python", "Python.Python.3.12"),
+                    ("wsl", "Microsoft.WSL"),
+                ];
+                for name in &missing {
+                    let id = ids.iter().find(|(n, _)| n == name).map(|(_, i)| *i).unwrap_or("");
+                    if id.is_empty() {
+                        continue;
+                    }
+                    let cmd = Cmd {
+                        program: PathBuf::from("winget"),
+                        args: vec![
+                            "install".to_string(),
+                            "-e".to_string(),
+                            "--id".to_string(),
+                            id.to_string(),
+                            "--accept-source-agreements".to_string(),
+                            "--accept-package-agreements".to_string(),
+                        ],
+                        cwd: settings::repo(&self.s),
+                        env: self.env(),
+                        label: format!("install {name}"),
+                    };
+                    self.run(cmd);
+                }
+                self.deps_cache = None;
+                jobs::note(
+                    &self.log,
+                    "deps: installs run in the background — watch the Console tab. Restart the \
+                     workbench after installing Rust or Python so PATH updates take effect.",
+                );
+            }
+        }
     }
 
     /// Probe the build prerequisites the recompiler projects need.
@@ -2743,7 +2816,7 @@ impl App {
         readable_bars(ui);
         let dark = ui.visuals().dark_mode;
         ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("functions {:.1}%", 100.0 * r.overall.matched_functions as f64 / r.overall.total_functions.max(1) as f64)).strong());
+            ui.label(RichText::new(format!("functions {:.1}% (includes level functions)", 100.0 * r.overall.matched_functions as f64 / r.overall.total_functions.max(1) as f64)).strong());
             let w = fit(ui, 0.0);
             ui.add(
                 egui::ProgressBar::new((r.overall.matched_functions as f64 / r.overall.total_functions.max(1) as f64) as f32)
@@ -2917,7 +2990,16 @@ impl App {
                 );
             });
         }
-        if !self.levels.is_empty() {
+        if self.levels.is_empty() {
+            ui.separator();
+            ui.label(
+                RichText::new(
+                    "Level inventory — no level functions found (check config/overlays.tsv, \
+                     overlay_functions.tsv and src/overlays).",
+                )
+                .weak(),
+            );
+        } else {
             ui.separator();
             let tm: usize = self.levels.iter().map(|l| l.matched).sum();
             let tt: usize = self.levels.iter().map(|l| l.total).sum();
@@ -3332,25 +3414,35 @@ impl App {
                 self.report.as_ref()
             };
             match rep {
-                Some(rep) => ui.label(
-                    RichText::new(format!(
-                        "Progress tab: {} / {} functions matched · {:.2}% code  [{}]",
-                        rep.overall.matched_functions,
-                        rep.overall.total_functions,
-                        rep.overall.code_percent,
-                        if self.s.version == "pal" {
-                            "progress/pal/report.json"
-                        } else {
-                            "progress/report.json"
-                        }
-                    ))
-                    .small(),
-                ),
-                None => ui.label(
-                    RichText::new("Progress report not loaded — hit Reload reports")
-                        .weak()
-                        .small(),
-                ),
+                Some(rep) => {
+                    let frac = if rep.overall.total_functions > 0 {
+                        rep.overall.matched_functions as f32 / rep.overall.total_functions as f32
+                    } else {
+                        0.0
+                    };
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .desired_width(f32::INFINITY)
+                            .text(format!(
+                                "{} / {} functions matched · {:.2}% code  [{}]",
+                                rep.overall.matched_functions,
+                                rep.overall.total_functions,
+                                rep.overall.code_percent,
+                                if self.s.version == "pal" {
+                                    "progress/pal/report.json"
+                                } else {
+                                    "progress/report.json"
+                                }
+                            )),
+                    );
+                }
+                None => {
+                    ui.label(
+                        RichText::new("Progress report not loaded — hit Reload reports")
+                            .weak()
+                            .small(),
+                    );
+                }
             };
             ui.separator();
             ui.label(
@@ -5119,9 +5211,21 @@ impl App {
                     self.progress_tab(ui)
                 }
                 Tab::Functions => self.functions_tab(ui),
-                Tab::CCode => self.ccode_tab(ui),
+                Tab::CCode => {
+                    // entering the tab: reload the reports so the cross-check strip is current
+                    if self.last_tab != Tab::CCode {
+                        self.refresh();
+                    }
+                    self.ccode_tab(ui)
+                }
                 Tab::Upstream => self.upstream_tab(ui),
-                Tab::Levels => self.levels_tab(ui),
+                Tab::Levels => {
+                    // entering the tab: recompute levels so the bars always update
+                    if self.last_tab != Tab::Levels {
+                        self.refresh();
+                    }
+                    self.levels_tab(ui)
+                }
                 Tab::Found => self.found_tab(ui),
                 Tab::Try => self.try_tab(ui),
                 Tab::Waves => self.waves_tab(ui),
