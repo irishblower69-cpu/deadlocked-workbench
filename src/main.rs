@@ -9,6 +9,8 @@ mod jobs;
 mod repo;
 mod settings;
 mod toolkit;
+#[cfg(test)]
+mod ui_tests;
 
 use eframe::egui;
 use egui::{Color32, RichText};
@@ -201,6 +203,8 @@ struct Scan {
     rows: Vec<FnRow>,
     busy: bool,
     gen: u64,
+    /// asked for again while it was running
+    again: bool,
 }
 
 #[derive(Clone)]
@@ -344,6 +348,7 @@ struct App {
     wave_queue: bool,
     wave_main: bool,
     wave_near: bool,
+    wave_order: &'static str,
     wave_sel: Option<String>,
     // claims
     claim_func: String,
@@ -393,6 +398,10 @@ struct App {
     found_show: String,
     found_filter: String,
     // decomp agent tab: last tool output + struct/offset query
+    /// when the reports and counts were last read
+    read_at: std::time::Instant,
+    agent_job: Option<std::sync::mpsc::Receiver<String>>,
+    cross_job: Option<std::sync::mpsc::Receiver<String>>,
     agent_out: String,
     agent_query: String,
     // cross-port tab: donor matcher output + function query
@@ -403,7 +412,10 @@ struct App {
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         cc.egui_ctx.set_theme(egui::Theme::Dark);
-        let s = settings::load();
+        Self::with(settings::load())
+    }
+
+    fn with(s: Settings) -> Self {
         settings::use_runtime(&s);
         let mut app = App {
             checks: Vec::new(),
@@ -416,7 +428,7 @@ impl App {
             tab: Tab::Setup,
             last_tab: Tab::Setup,
             deps_cache: None,
-            scan: Arc::new(Mutex::new(Scan { rows: Vec::new(), busy: false, gen: 0 })),
+            scan: Arc::new(Mutex::new(Scan { rows: Vec::new(), busy: false, gen: 0, again: false })),
             rows: Vec::new(),
             rows_gen: 0,
             report: None,
@@ -464,6 +476,7 @@ impl App {
             wave_queue: true,
             wave_main: false,
             wave_near: false,
+            wave_order: "easy",
             wave_sel: None,
             claim_func: String::new(),
             claim_list: Vec::new(),
@@ -503,6 +516,9 @@ impl App {
             found_when: String::new(),
             found_show: "new".to_string(),
             found_filter: String::new(),
+            read_at: std::time::Instant::now(),
+            agent_job: None,
+            cross_job: None,
             agent_out: String::new(),
             agent_query: String::new(),
             cross_out: String::new(),
@@ -525,7 +541,6 @@ impl App {
         app.refresh();
         app.refresh_bulk();
         app.scan_games();
-        let _ = cc;
         app
     }
 
@@ -623,6 +638,7 @@ impl App {
         {
             let mut g = shared.lock().unwrap();
             if g.busy {
+                g.again = true; // files may have changed since that scan read them: poll() scans once more
                 return;
             }
             g.busy = true;
@@ -630,15 +646,49 @@ impl App {
         let root = settings::repo(&self.s);
         let version = self.s.version.clone();
         std::thread::spawn(move || {
-            let rows = repo::scan(&root, &version);
+            // a scan that fails must not leave `busy` set, or every later Rescan does nothing
+            let rows = std::panic::catch_unwind(|| repo::scan(&root, &version));
             let mut g = shared.lock().unwrap();
-            g.rows = rows;
-            g.gen += 1;
+            if let Ok(rows) = rows {
+                g.rows = rows;
+                g.gen += 1;
+            }
             g.busy = false;
         });
     }
 
+    /// Read everything again: the function list, the reports and the level counts.
+    fn rescan_all(&mut self) {
+        self.refresh();
+        self.refresh_bulk();
+        self.rescan();
+        let matched: usize = self.levels.iter().map(|l| l.matched).sum();
+        let total: usize = self.levels.iter().map(|l| l.total).sum();
+        jobs::note(&self.log, format!("rescan: {} levels, {matched} of {total} level functions matched", self.levels.len()));
+    }
+
+    /// The Rescan button, the same on every tab: shows that it is working, and when it last read the files.
+    fn rescan_button(&mut self, ui: &mut egui::Ui) {
+        let busy = self.scan.lock().unwrap().busy;
+        let tip = "read the function lists, the match maps and the progress reports of the project folder again";
+        if ui.add_enabled(!busy, egui::Button::new("Rescan")).on_hover_text(tip).clicked() {
+            self.rescan_all();
+        }
+        if busy {
+            ui.spinner();
+        }
+        let ago = self.read_at.elapsed().as_secs();
+        let ago = match ago {
+            0..=4 => "read just now".to_string(),
+            5..=59 => format!("read {ago} s ago"),
+            _ => format!("read {} min ago", ago / 60),
+        };
+        ui.label(RichText::new(ago).small().weak());
+    }
+
     fn refresh(&mut self) {
+        self.read_at = std::time::Instant::now();
+        self.lv_disc = None;
         self.load_scanned();
         let root = settings::repo(&self.s);
         self.report = repo::parse_report(&root.join("progress").join("report.json"));
@@ -666,6 +716,24 @@ impl App {
                 ctx.request_repaint_after(Duration::from_millis(400));
             }
         }
+        let again = {
+            let mut g = self.scan.lock().unwrap();
+            !g.busy && std::mem::take(&mut g.again)
+        };
+        if again {
+            self.rescan();
+        }
+        for (job, out) in [(&mut self.agent_job, &mut self.agent_out), (&mut self.cross_job, &mut self.cross_out)] {
+            match job.as_ref().map(|j| j.try_recv()) {
+                Some(Ok(text)) => {
+                    *out = text;
+                    *job = None;
+                }
+                Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => *job = None,
+                Some(Err(_)) => ctx.request_repaint_after(Duration::from_millis(200)),
+                None => {}
+            }
+        }
         // a finished OpenRAC fetch changed the reports and the function list: show them at once
         let bulk = self.active.iter().find(|r| r.label == BULK_GHIDRA || r.label == SCAN_ALL || r.label == CHECK_FOUND || r.label == CROSS_CHECK).map(|r| r.done.load(Ordering::SeqCst));
         // recount while a bulk run writes tables, when it ends, and after a disc switch
@@ -677,7 +745,14 @@ impl App {
         let updated = self.active.iter().any(|r| {
             (r.label == OPENRAC_FETCH || r.label == PROMOTE || r.label.starts_with("progress") || r.label.starts_with("match_map")) && r.done.load(Ordering::SeqCst)
         });
+        // claims and waves are small tables: show what the command did to them
+        let tables = self.active.iter().any(|r| (r.label.starts_with("claim") || r.label.starts_with("wave")) && r.done.load(Ordering::SeqCst));
         self.active.retain(|r| !r.done.load(Ordering::SeqCst));
+        if tables {
+            let root = settings::repo(&self.s);
+            self.waves = repo::waves(&root);
+            self.claim_list = claims_of(&root);
+        }
         if updated {
             self.refresh();
             self.refresh_bulk();
@@ -1387,7 +1462,7 @@ impl App {
                 ("Scan textures", "--scan-textures"),
                 ("Batch commit", "--batch-commit --force-commit"),
             ] {
-                if ui.button(label).clicked() {
+                if ui.add_enabled(self.agent_job.is_none(), egui::Button::new(label)).clicked() {
                     self.agent_run(&py, &tool, &repo, arg);
                 }
             }
@@ -1428,22 +1503,38 @@ impl App {
             });
     }
 
+    /// Run a tool without stopping the window; poll() puts what it printed in the tab.
+    fn run_aside(&self, py: &Path, tool: &Path, repo: &Path, args: Vec<String>) -> std::sync::mpsc::Receiver<String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (py, tool, repo, env) = (py.to_path_buf(), tool.to_path_buf(), repo.to_path_buf(), self.env());
+        std::thread::spawn(move || {
+            let line = jobs::display(&tool, &args);
+            let done = std::process::Command::new(&py)
+                .arg(&tool)
+                .args(&args)
+                .envs(env)
+                .current_dir(&repo)
+                .stdin(std::process::Stdio::null())
+                .creation_flags(jobs::CREATE_NO_WINDOW)
+                .output();
+            let _ = tx.send(match done {
+                Ok(o) => format!(
+                    "$ {line}\n\n{}\n{}\n[{}]",
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr),
+                    jobs::exit_text(o.status)
+                ),
+                Err(e) => format!("$ {line}\n\ncould not start: {e}"),
+            });
+        });
+        rx
+    }
+
     fn agent_run(&mut self, py: &Path, tool: &Path, repo: &Path, arg: &str) {
-        let cmd = std::process::Command::new(py)
-            .arg(tool)
-            .args(arg.split_whitespace())
-            .current_dir(repo)
-            .output();
-        self.agent_out = match cmd {
-            Ok(o) => format!(
-                "$ {} {}\n\n{}\n{}",
-                py.display(),
-                arg,
-                String::from_utf8_lossy(&o.stdout),
-                String::from_utf8_lossy(&o.stderr)
-            ),
-            Err(e) => format!("run failed: {e}"),
-        };
+        let mut args: Vec<String> = vec!["--repo".to_string(), repo.display().to_string()];
+        args.extend(arg.split_whitespace().map(str::to_string));
+        self.agent_out = format!("$ {}\n\nrunning…", jobs::display(tool, &args));
+        self.agent_job = Some(self.run_aside(py, tool, repo, args));
     }
 
     /// Cross-port tab: join the RAC4 catalogues against a public decomp donor
@@ -1493,7 +1584,7 @@ impl App {
                 ("Match", "--match --only-open --worklist"),
                 ("Match (all sizes)", "--match --only-open --min-size 0 --worklist"),
             ] {
-                if ui.button(label).clicked() {
+                if ui.add_enabled(self.cross_job.is_none(), egui::Button::new(label)).clicked() {
                     self.crossport_run(&py, &tool, &repo, arg);
                 }
             }
@@ -1533,21 +1624,10 @@ impl App {
     }
 
     fn crossport_run(&mut self, py: &Path, tool: &Path, repo: &Path, arg: &str) {
-        let cmd = std::process::Command::new(py)
-            .arg(tool)
-            .args(arg.split_whitespace())
-            .current_dir(repo)
-            .output();
-        self.cross_out = match cmd {
-            Ok(o) => format!(
-                "$ {} {}\n\n{}\n{}",
-                py.display(),
-                arg,
-                String::from_utf8_lossy(&o.stdout),
-                String::from_utf8_lossy(&o.stderr)
-            ),
-            Err(e) => format!("run failed: {e}"),
-        };
+        let mut args: Vec<String> = Vec::new();
+        args.extend(arg.split_whitespace().map(str::to_string));
+        self.cross_out = format!("$ {}\n\nrunning…", jobs::display(tool, &args));
+        self.cross_job = Some(self.run_aside(py, tool, repo, args));
     }
 
     /// Recompiler data from ratchet-gladiator-native: pre-generated recompiled
@@ -1587,10 +1667,10 @@ impl App {
         });
         ui.horizontal(|ui| {
             if ui.button("Open rec data").clicked() {
-                let _ = std::process::Command::new("explorer").arg(out.display().to_string()).spawn();
+                open_folder(&self.log, &out);
             }
             if ui.button("Open port dir").clicked() {
-                let _ = std::process::Command::new("explorer").arg(port.display().to_string()).spawn();
+                open_folder(&self.log, &port);
             }
         });
         ui.separator();
@@ -1651,9 +1731,7 @@ impl App {
         });
         ui.horizontal(|ui| {
             if ui.button("Open recompilers folder").clicked() {
-                let _ = std::process::Command::new("explorer")
-                    .arg(recomp.display().to_string())
-                    .spawn();
+                open_folder(&self.log, &recomp);
             }
         });
         ui.separator();
@@ -2070,12 +2148,7 @@ impl App {
                 }
             }
             ui.horizontal(|ui| {
-                if ui.button("Rescan repo").clicked() {
-                    self.rescan();
-                }
-                if ui.button("Refresh reports").clicked() {
-                    self.refresh();
-                }
+                self.rescan_button(ui);
             });
             ui.horizontal(|ui| {
                 if ui.button("Disc SHA-1").clicked() {
@@ -2295,11 +2368,24 @@ impl App {
                     return;
                 }
                 let mut args = vec!["tools/check_func.py".to_string(), name.clone()];
-                if on(&self.s, "diff") {
-                    args.push("--diff".to_string());
-                }
                 if on(&self.s, "where") {
-                    args.push("--where".to_string());
+                    args.insert(1, "--where".to_string());
+                } else {
+                    // the Try tab's file, else the C the project has for it
+                    let root = settings::repo(&self.s);
+                    let own = format!("build/try/{name}/{}", self.try_file);
+                    let src = self.rows.iter().find(|r| r.name == name).map(|r| r.src.clone()).unwrap_or_default();
+                    let Some(file) = [own, src].into_iter().find(|p| !p.is_empty() && root.join(p).is_file()) else {
+                        jobs::note(&self.log, format!("{name} has no C to check yet: write it on the Try tab, or switch --where on"));
+                        return;
+                    };
+                    args.push(file);
+                    if on(&self.s, "diff") {
+                        args.push("--diff".to_string());
+                    }
+                }
+                if !version.is_empty() {
+                    args.splice(1..1, ["--version".to_string(), version.clone()]);
                 }
                 let c = self.py(args, &format!("check {name}"));
                 self.run(c);
@@ -2373,6 +2459,8 @@ impl App {
                     args.push("-P".to_string());
                     args.push(jobs_n);
                 }
+                // what the assembler refuses (about 11,000 instructions a level) becomes .word in the next round
+                args.extend(["--rounds".to_string(), "3".to_string()]);
                 let c = self.py(args, "build_levels");
                 self.run(c);
             }
@@ -2638,7 +2726,7 @@ impl App {
         // the visible edge, taken once: a row that is too wide would widen the ones after it
         let edge = ui.clip_rect().right().min(ui.max_rect().right()) - 14.0;
         // what is left of the row for a bar, keeping `after` for the text behind it
-        let fit = move |ui: &egui::Ui, after: f32| (edge - ui.cursor().left() - after).max(60.0);
+        let fit = move |ui: &egui::Ui, after: f32| (edge - ui.cursor().left() - after).max(250.0); // room for its text; the tab scrolls
         let shown = if self.prog_pal {
             self.pal.clone().or_else(|| self.report.clone())
         } else {
@@ -2861,10 +2949,9 @@ impl App {
     }
 
     fn levels_tab(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            if ui.button("Rescan").clicked() {
-                self.refresh();
-            }
+        // wrapped: a line wider than the tab would stretch everything under it past the edge
+        ui.horizontal_wrapped(|ui| {
+            self.rescan_button(ui);
             ui.label(
                 RichText::new(
                     "Level map — every Ratchet: Deadlocked level and how much of it is decompiled. \
@@ -2888,27 +2975,29 @@ impl App {
         let dark = ui.visuals().dark_mode;
         let tot: usize = self.levels.iter().map(|l| l.total).sum();
         let mat: usize = self.levels.iter().map(|l| l.matched).sum();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(format!("{} levels", self.levels.len())).strong());
-            ui.label(
-                RichText::new(format!(
-                    "functions {} matched / {} total ({} open)",
-                    mat,
-                    tot,
-                    tot.saturating_sub(mat)
-                ))
-                .strong(),
-            );
-            ui.add(
-                egui::ProgressBar::new(if tot > 0 { mat as f32 / tot as f32 } else { 0.0 })
-                    .fill(Level::Verdict.color(dark)),
-            );
+            ui.label(RichText::new(format!("functions {} matched / {} total ({} open)", mat, tot, tot.saturating_sub(mat))).strong());
             if let Some(d) = self.lv_disc {
                 ui.label(RichText::new(format!("· {} discovered (inventory)", d)).strong());
             }
         });
+        // on a row of its own, as wide as the tab and no wider
+        let part = mat as f32 / tot.max(1) as f32;
+        ui.add(
+            egui::ProgressBar::new(part)
+                .desired_width(ui.available_width())
+                .text(format!("{:.1}%", 100.0 * part))
+                .fill(bar_fill(true, dark)),
+        );
         ui.separator();
-        header(ui, &[(6, "level"), (42, "directory"), (9, "text"), (8, "funcs"), (8, "match"), (8, "open"), (6, "%")]);
+        // the names get what the numbers, the bar and the button leave, so a row fits the tab
+        const BAR: f32 = 90.0;
+        const LIST: f32 = 40.0;
+        let char_w = ui.fonts(|f| f.glyph_width(&egui::FontId::monospace(egui::TextStyle::Small.resolve(ui.style()).size), 'M'));
+        let gaps = 2.0 * ui.spacing().item_spacing.x + ui.spacing().scroll.bar_width + 14.0;
+        let name_w = (((ui.available_width() - BAR - LIST - gaps) / char_w) as usize).saturating_sub(46).clamp(8, 42);
+        header(ui, &[(6, "level"), (name_w, "directory"), (8, "text"), (7, "funcs"), (7, "match"), (7, "open"), (6, "%")]);
         egui::ScrollArea::vertical().max_height(300.0).auto_shrink([false, false]).show(ui, |ui| {
             for l in &self.levels {
                 let open = l.total.saturating_sub(l.matched);
@@ -2916,9 +3005,9 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!(
-                            "{:<6} {:<42} {:>8} {:>7} {:>7} {:>7} {:>5.1}%",
+                            "{:<6} {:<name_w$} {:>8} {:>7} {:>7} {:>7} {:>5.1}%",
                             l.id,
-                            l.name,
+                            shorten(&l.name, name_w),
                             repo::fmt_bytes(l.text_size),
                             l.total,
                             l.matched,
@@ -2930,7 +3019,7 @@ impl App {
                     );
                     ui.add(
                         egui::ProgressBar::new(if l.total > 0 { l.matched as f32 / l.total as f32 } else { 0.0 })
-                            .desired_width(90.0)
+                            .desired_width(BAR)
                             .fill(if open == 0 { Level::Verdict.color(dark) } else { Level::Warn.color(dark) }),
                     );
                     if ui.button("list").clicked() {
@@ -2944,7 +3033,7 @@ impl App {
         let dir = self.s.sweep_dir.clone();
         let ver = self.s.version.clone();
         let repo_root = settings::repo(&self.s);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("discovered functions").strong());
             ui.add(
                 egui::TextEdit::singleline(&mut self.lv_text)
@@ -3031,9 +3120,7 @@ impl App {
                         ui.selectable_value(&mut self.f_filter, i, *f);
                     }
                 });
-            if ui.button("Rescan").clicked() {
-                self.rescan();
-            }
+            self.rescan_button(ui);
             ui.label(RichText::new(format!("{} functions", self.rows.len())).weak());
         });
         let idx = self.filtered();
@@ -3061,7 +3148,7 @@ impl App {
         );
         let dark = ui.visuals().dark_mode;
         let start = self.page * page;
-        egui::ScrollArea::vertical()
+        egui::ScrollArea::both()
             .auto_shrink([false, false])
             .show_rows(ui, 18.0, (idx.len() - start).min(page), |ui, range| {
                 for k in range {
@@ -3140,7 +3227,7 @@ impl App {
                     open_file(&self.log, &try_dir.join("CONTEXT.md"));
                 }
                 if ui.button("Open try folder").clicked() {
-                    open_folder(&try_dir);
+                    open_folder(&self.log, &try_dir);
                 }
                 if ui.button("Claim it").clicked() {
                     let c = self.py(
@@ -3193,9 +3280,7 @@ impl App {
             {
                 self.rescan();
             }
-            if ui.button("Rescan").clicked() {
-                self.rescan();
-            }
+            self.rescan_button(ui);
             if ui.button("Recheck").clicked() {
                 self.cc_stats = None;
             }
@@ -3236,7 +3321,7 @@ impl App {
             self.cc_stats.unwrap_or((0, 0, 0, 0, 0, 0));
 
         // cross-check strip: what the Progress tab reports vs what the tree holds
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let rep = if self.s.version == "pal" {
                 self.pal.as_ref()
             } else {
@@ -3357,7 +3442,7 @@ impl App {
             );
             let dark = cols[0].visuals().dark_mode;
             let start = self.cc_page * page;
-            egui::ScrollArea::vertical()
+            egui::ScrollArea::both()
                 .auto_shrink([false, false])
                 .show_rows(&mut cols[0], 18.0, (idx.len() - start).min(page), |ui, range| {
                     for k in range {
@@ -3412,7 +3497,7 @@ impl App {
                     }
                 }
             }
-            egui::ScrollArea::vertical()
+            egui::ScrollArea::both()
                 .id_salt("cc_code_area")
                 .auto_shrink([false, false])
                 .show(&mut cols[1], |ui| {
@@ -3831,7 +3916,7 @@ impl App {
     }
 
     fn waves_tab(&mut self, ui: &mut egui::Ui) {
-        egui::CollapsingHeader::new("plan · claim · status · land · stage").default_open(true).show(ui, |ui| {
+        egui::CollapsingHeader::new("plan · auto · claim · status · land · release · stage").default_open(true).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("wave").strong());
                 ui.add(egui::TextEdit::singleline(&mut self.wave_name).desired_width(150.0));
@@ -3848,11 +3933,22 @@ impl App {
                 ui.checkbox(&mut self.wave_queue, "--queue");
                 ui.checkbox(&mut self.wave_main, "--main");
                 ui.checkbox(&mut self.wave_near, "--near");
+                ui.label("order");
+                egui::ComboBox::from_id_salt("wave_order").selected_text(self.wave_order).show_ui(ui, |ui| {
+                    for (order, what) in [
+                        ("easy", "most like a matched function first"),
+                        ("auto", "only what the auto button can write C for"),
+                        ("shared", "the code most levels share first"),
+                        ("size", "smallest first"),
+                    ] {
+                        ui.selectable_value(&mut self.wave_order, order, format!("{order}: {what}"));
+                    }
+                });
             });
             let name = self.wave_name.clone();
             let id = self.wave_id.clone();
             let level = self.wave_level.clone();
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("plan").clicked() {
                     let mut args = vec!["tools/wave.py".to_string(), "plan".to_string(), name.clone()];
                     if self.wave_queue {
@@ -3876,9 +3972,15 @@ impl App {
                         args.push("--level".to_string());
                         args.push(level.clone());
                     }
+                    args.push("--order".to_string());
+                    args.push(self.wave_order.to_string());
                     let c = self.py(args, "wave plan");
                     self.run(c);
                     settings::remember(&mut self.s.recent_waves, &name);
+                }
+                if ui.button("auto").on_hover_text("Tries the C of matched functions with the same instructions, with this one's callees, globals and constants").clicked() {
+                    let c = self.py(vec!["tools/wave.py".to_string(), "auto".to_string(), name.clone()], "wave auto");
+                    self.run(c);
                 }
                 if ui.button("claim").clicked() {
                     let args = vec![
@@ -3901,11 +4003,16 @@ impl App {
                     let c = self.py(vec!["tools/wave.py".to_string(), "land".to_string(), name.clone(), "--dry-run".to_string()], "wave land");
                     self.run(c);
                 }
-                if ui.button("stage --max").clicked() {
-                    let c = self.py(
-                        vec!["tools/wave.py".to_string(), "stage".to_string(), "--max".to_string(), self.s.max_size.to_string()],
-                        "wave stage",
-                    );
+                if ui.button("land").on_hover_text("Puts the wave's EXACT functions in src/, each compiled and compared once more there").clicked() {
+                    let c = self.py(vec!["tools/wave.py".to_string(), "land".to_string(), name.clone()], "wave land");
+                    self.run(c);
+                }
+                if ui.button("release").on_hover_text("Gives back functions claimed more than 2 hours ago and still not exact").clicked() {
+                    let c = self.py(vec!["tools/wave.py".to_string(), "release".to_string(), name.clone()], "wave release");
+                    self.run(c);
+                }
+                if ui.button("stage").on_hover_text("Keeps the near misses (at most 15% of the bytes differ) in nonmatching/").clicked() {
+                    let c = self.py(vec!["tools/wave.py".to_string(), "stage".to_string()], "wave stage");
                     self.run(c);
                 }
                 if ui.button("Refresh waves").clicked() {
@@ -3961,7 +4068,7 @@ impl App {
                     ui.ctx().copy_text(p);
                 }
                 if ui.button("open wave folder").clicked() {
-                    open_folder(&settings::repo(&self.s).join("build").join("waves"));
+                    open_folder(&self.log, &settings::repo(&self.s).join("build").join("waves"));
                 }
             });
             egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(200.0).show(ui, |ui| {
@@ -4027,21 +4134,23 @@ impl App {
             ui.label(RichText::new("owner").strong());
             ui.add(egui::TextEdit::singleline(&mut self.s.owner).desired_width(120.0));
             ui.add(egui::TextEdit::singleline(&mut self.claim_func).hint_text("func_L01_00631CB8").desired_width(200.0));
-            if ui.button("claim").clicked() {
+            let named = !self.claim_func.trim().is_empty();
+            let need = "type a function's name in the box first";
+            if ui.add_enabled(named, egui::Button::new("claim")).on_disabled_hover_text(need).clicked() {
                 let c = self.py(
                     vec!["tools/claims.py".to_string(), "claim".to_string(), self.s.owner.clone(), self.claim_func.clone()],
                     "claims claim",
                 );
                 self.run(c);
             }
-            if ui.button("release").clicked() {
+            if ui.add_enabled(named, egui::Button::new("release")).on_disabled_hover_text(need).clicked() {
                 let c = self.py(
                     vec!["tools/claims.py".to_string(), "release".to_string(), self.s.owner.clone(), self.claim_func.clone()],
                     "claims release",
                 );
                 self.run(c);
             }
-            if ui.button("who").clicked() {
+            if ui.add_enabled(named, egui::Button::new("who")).on_disabled_hover_text(need).clicked() {
                 let c = self.py(vec!["tools/claims.py".to_string(), "who".to_string(), self.claim_func.clone()], "claims who");
                 self.run(c);
             }
@@ -4206,7 +4315,11 @@ impl App {
 
     fn console_tab(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.view.0).hint_text("filter log…").desired_width(220.0));
+            if ui.add(egui::TextEdit::singleline(&mut self.view.0).hint_text("filter log…").desired_width(220.0)).changed() {
+                // choose the lines again: the ones already shown were picked with the old filter
+                self.view.2 = 0;
+                self.view.3.clear();
+            }
             ui.checkbox(&mut self.follow, "follow");
             if ui.button("Clear").clicked() {
                 let mut l = self.log.lock().unwrap();
@@ -4226,7 +4339,7 @@ impl App {
                 ui.ctx().copy_text(text);
             }
             if ui.button("Open log folder").clicked() {
-                open_folder(&settings::log_dir(&self.s));
+                open_folder(&self.log, &settings::log_dir(&self.s));
             }
             if ui.button("New log file").clicked() {
                 let mut l = self.log.lock().unwrap();
@@ -4258,7 +4371,7 @@ impl App {
         let log = log.lock().unwrap();
         let f = self.view.0.to_ascii_lowercase();
         if self.view.1 != log.generation || self.view.2 > log.lines.len() {
-            self.view = (f.clone(), log.generation, 0, Vec::new());
+            self.view = (self.view.0.clone(), log.generation, 0, Vec::new());
         }
         for i in self.view.2..log.lines.len() {
             let (_, t) = &log.lines[i];
@@ -4688,6 +4801,14 @@ fn build_checks(s: &Settings) -> Vec<Check> {
     out
 }
 
+/// TEXT in at most N characters, with an ellipsis where it was cut.
+fn shorten(text: &str, n: usize) -> String {
+    if text.chars().count() <= n {
+        return text.to_string();
+    }
+    text.chars().take(n.saturating_sub(1)).chain(['…']).collect()
+}
+
 fn open_file(log: &Log, path: &Path) {
     if path.is_file() {
         let _ = std::process::Command::new("cmd")
@@ -4700,7 +4821,15 @@ fn open_file(log: &Log, path: &Path) {
     }
 }
 
-fn open_folder(path: &Path) {
+fn open_folder(log: &Log, path: &Path) {
+    if !path.is_dir() {
+        jobs::note(log, format!("{} does not exist yet", path.display()));
+        return;
+    }
+    show_folder(path);
+}
+
+fn show_folder(path: &Path) {
     let _ = std::process::Command::new("cmd")
         .args(["/C", "start", "", &path.display().to_string()])
         .creation_flags(jobs::CREATE_NO_WINDOW)
@@ -4751,8 +4880,8 @@ fn folder_row(ui: &mut egui::Ui, label: &str, hint: &str, value: &mut String) {
                 *value = p.to_string_lossy().into_owned();
             }
         }
-        if ui.button("open").clicked() && !value.is_empty() {
-            open_folder(Path::new(value.as_str()));
+        if ui.add_enabled(Path::new(value.as_str()).is_dir(), egui::Button::new("open")).on_disabled_hover_text("no such folder").clicked() {
+            show_folder(Path::new(value.as_str()));
         }
     });
 }
@@ -4938,6 +5067,12 @@ fn detect_ghidra() -> String {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.draw(ctx);
+    }
+}
+
+impl App {
+    fn draw(&mut self, ctx: &egui::Context) {
         self.poll(ctx);
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.add_space(3.0);
@@ -4945,7 +5080,8 @@ impl eframe::App for App {
                 ui.heading("Rac4 Workbench");
                 ui.label(RichText::new("Ratchet: Deadlocked decompilation: setup · build · progress · try · waves · claims").weak());
             });
-            ui.horizontal(|ui| {
+            // wrapped, or a small window cuts the last tabs off
+            ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut self.tab, Tab::Setup, "Setup & build");
                 ui.selectable_value(&mut self.tab, Tab::Progress, "Progress");
                 ui.selectable_value(&mut self.tab, Tab::Functions, "Functions");
@@ -4972,32 +5108,35 @@ impl eframe::App for App {
             .default_width(390.0)
             .min_width(300.0)
             .show(ctx, |ui| self.side(ui));
-        egui::CentralPanel::default().show(ctx, |ui| match self.tab {
-            Tab::Setup => self.setup_tab(ui),
-            Tab::Progress => {
-                // entering the tab: reload the reports so whatever a commit refreshed is visible
-                if self.last_tab != Tab::Progress {
-                    self.refresh();
+        // every tab scrolls both ways when it does not fit; each keeps its own place
+        egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::both().id_salt(("tab", self.tab as usize)).auto_shrink([false, false]).show(ui, |ui| match self.tab {
+                Tab::Setup => self.setup_tab(ui),
+                Tab::Progress => {
+                    // entering the tab: reload the reports so whatever a commit refreshed is visible
+                    if self.last_tab != Tab::Progress {
+                        self.refresh();
+                    }
+                    self.progress_tab(ui)
                 }
-                self.progress_tab(ui)
-            }
-            Tab::Functions => self.functions_tab(ui),
-            Tab::CCode => self.ccode_tab(ui),
-            Tab::Upstream => self.upstream_tab(ui),
-            Tab::Levels => self.levels_tab(ui),
-            Tab::Found => self.found_tab(ui),
-            Tab::Try => self.try_tab(ui),
-            Tab::Waves => self.waves_tab(ui),
-            Tab::Claims => self.claims_tab(ui),
-            Tab::Checks => self.checks_tab(ui),
-            Tab::Ghidra => self.ghidra_tab(ui),
-            Tab::Agent => self.agent_tab(ui),
-            Tab::Crossport => self.crossport_tab(ui),
-            Tab::Recomp => self.recomp_tab(ui),
-            Tab::Deps => self.deps_tab(ui),
-            Tab::Tools => self.tools_tab(ui),
-            Tab::Guides => self.guides_tab(ui),
-            Tab::Console => self.console_tab(ui),
+                Tab::Functions => self.functions_tab(ui),
+                Tab::CCode => self.ccode_tab(ui),
+                Tab::Upstream => self.upstream_tab(ui),
+                Tab::Levels => self.levels_tab(ui),
+                Tab::Found => self.found_tab(ui),
+                Tab::Try => self.try_tab(ui),
+                Tab::Waves => self.waves_tab(ui),
+                Tab::Claims => self.claims_tab(ui),
+                Tab::Checks => self.checks_tab(ui),
+                Tab::Ghidra => self.ghidra_tab(ui),
+                Tab::Agent => self.agent_tab(ui),
+                Tab::Crossport => self.crossport_tab(ui),
+                Tab::Recomp => self.recomp_tab(ui),
+                Tab::Deps => self.deps_tab(ui),
+                Tab::Tools => self.tools_tab(ui),
+                Tab::Guides => self.guides_tab(ui),
+                Tab::Console => self.console_tab(ui),
+            });
         });
         self.last_tab = self.tab;
         // another disc: its own function list and level counts (once a running scan is done)

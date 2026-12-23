@@ -62,7 +62,14 @@ def build():
         return "same exe as before"
     old.parent.mkdir(exist_ok=True)
     if old.is_file():  # renaming also works while it runs
-        os.replace(old, old.with_name("Rac4 Workbench.previous.exe"))
+        for n in ("", *range(2, 10)):
+            try:
+                os.replace(old, old.with_name(f"Rac4 Workbench.previous{n}.exe"))
+                break
+            except PermissionError:  # an open window still runs that older copy: take another name
+                continue
+        else:
+            sys.exit("close the open Rac4 Workbench windows, then build again")
     shutil.copy2(new, old)
     return f"new build in {EXE}; commit it with the change"
 
@@ -173,7 +180,7 @@ def make(commit, shared, repo, packages, since):
         (wb / ".git/ORIG_HEAD").unlink(missing_ok=True)
         git("config", "--unset", "core.logAllRefUpdates", cwd=wb)
         git("remote", "add", "origin", ORIGIN, cwd=wb)
-        shutil.copytree(BASE / "rac4-mcp", stage / "rac4-mcp")
+        shutil.copytree(home_of("rac4-mcp") / "rac4-mcp", stage / "rac4-mcp")
         env = dict(os.environ, RAC4_PACK_WORKBENCH=str(stage))
         if subprocess.run([sys.executable, str(HERE / "make-packages.py"), str(packs), *packages], env=env).returncode:
             sys.exit("the packages were not all written")

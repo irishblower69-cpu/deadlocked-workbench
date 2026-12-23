@@ -248,13 +248,15 @@ pub fn display(program: &Path, args: &[String]) -> String {
 fn reader_thread<S: std::io::Read + Send + 'static>(log: Log, stream: S, stderr: bool) {
     thread::spawn(move || {
         let mut reader = std::io::BufReader::new(stream);
-        let mut line = String::new();
+        // bytes, not a String: one character that is not UTF-8 must not end the log
+        let mut line = Vec::new();
         loop {
             line.clear();
-            match reader.read_line(&mut line) {
+            match reader.read_until(b'\n', &mut line) {
                 Ok(0) => break,
                 Ok(_) => {
-                    let t = line.trim_end();
+                    let t = String::from_utf8_lossy(&line);
+                    let t = t.trim_end();
                     if !t.is_empty() {
                         push(&log, Level::of(t, stderr), t.to_string());
                     }
