@@ -3436,9 +3436,10 @@ impl App {
                     } else {
                         0.0
                     };
+                    let w = ui.available_width().clamp(96.0, 1600.0); // a bar takes an endless width as it is, and egui then stops
                     ui.add(
                         egui::ProgressBar::new(frac)
-                            .desired_width(f32::INFINITY)
+                            .desired_width(w)
                             .text(format!(
                                 "{} / {} functions matched · {:.2}% code  [{}]",
                                 rep.overall.matched_functions,

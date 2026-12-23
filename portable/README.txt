@@ -57,7 +57,9 @@ WHAT IT INSTALLS THERE
 And in your user folder:
   rac4_iso\func_inventory Ghidra's function tables and C for the US and PAL discs
 
-If one of the first six folders is already there, setup renames it and keeps it. It
-backs up your Workbench settings too. Ghidra tables already there are left alone.
+If one of the first six folders is already there, setup renames it and keeps it. Matches in
+your old port folder that the new one does not have are brought over, so your progress never
+goes back, and the progress bars are counted again. Your Workbench settings are backed up and
+kept. Ghidra tables already there are left alone.
 
 This is a copy, not a sync: changes made on one PC do not appear on the other.

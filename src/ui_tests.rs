@@ -170,6 +170,8 @@ fn small_window(tabs: &[Tab]) {
                 shapes(o).into_iter().map(cut).fold(0.0f32, f32::max)
             };
             let first = frame(&mut app, &ctx, size, vec![]);
+            let endless: Vec<_> = shapes(&first).into_iter().filter(|(t, r, _)| t.is_empty() && r.width() == f32::INFINITY && r.min.x.is_finite()).collect();
+            assert!(endless.is_empty(), "tab {} draws a bar without an end: {endless:?}", tab as usize);
             let first = if first.shapes.is_empty() { first } else { frame(&mut app, &ctx, size, vec![]) };
             let before = far(&first);
             if before <= 4.0 {

@@ -138,6 +138,15 @@ $mark = Join-Path $rt 'setup-complete.txt'
 $id = (Get-FileHash (Join-Path $pk 'SHA256SUMS.txt') -Algorithm SHA256).Hash
 $again = (Test-Path $mark) -and ((Get-Content $mark -TotalCount 1) -eq $id) -and (Test-Path (Join-Path $port 'venv')) -and (Test-Path $ghidra)
 
+# Port folders that were used here before: their matches are brought into the new one further down.
+$olderPorts = @()
+$sfile = Join-Path (Join-Path $roaming 'rac4-workbench') 'settings.json'
+if (-not $again -and (Test-Path $sfile)) {
+    try { $r = "$(([IO.File]::ReadAllText($sfile) | ConvertFrom-Json).repo)" } catch { $r = '' }
+    if ($r) { $r = [Environment]::ExpandEnvironmentVariables($r) }
+    if ($r -and $r.TrimEnd('\', '/') -ne $port -and (Test-Path -LiteralPath (Join-Path $r 'tools\progress.py'))) { $olderPorts += $r }
+}
+
 if (-not $again) {
 $free = (New-Object IO.DriveInfo ([IO.Path]::GetPathRoot($Dest))).AvailableFreeSpace / 1GB
 if ($free -lt 25) { throw ('Not enough free space: {0:N0} GB free, 25 GB needed.' -f $free) }
@@ -147,6 +156,7 @@ foreach ($d in 'rac4-workbench', 'rac4-mcp', 'ratchet-deadlock-port', 'rac4-deco
     $p = Join-Path $Dest $d
     if (Test-Path $p) {
         Rename-Item $p "$d.before-$stamp"
+        if ($d -eq 'ratchet-deadlock-port') { $olderPorts += "$p.before-$stamp" }
         Write-Host "kept your existing $d as $d.before-$stamp"
     }
 }
@@ -248,19 +258,22 @@ call "%~dp0ghidra_12.1.2_PUBLIC\ghidraRun.bat" %*
 
 # Settings. The Workbench finds the bundled Python, Git and Java itself, so only this PC's
 # folders and the Linux part are written. Anything left out gets the program's own default.
-$sdir = Join-Path $roaming 'rac4-workbench'
-$sfile = Join-Path $sdir 'settings.json'
-New-Item -ItemType Directory -Force $sdir | Out-Null
+# Settings you already had are kept; only the folders are pointed at the ones just installed.
+New-Item -ItemType Directory -Force (Split-Path $sfile) | Out-Null
 $j = $null
 if (Test-Path $sfile) {
     Copy-Item $sfile "$sfile.before-$stamp"; Write-Host 'backed up your existing Workbench settings'
-    if ($again) { $j = [IO.File]::ReadAllText($sfile) | ConvertFrom-Json }
+    try { $j = [IO.File]::ReadAllText($sfile) | ConvertFrom-Json } catch { Write-Host 'your settings could not be read; writing new ones' }
 }
-if (-not $j) {
-    $j = [pscustomobject]@{
+$new = [pscustomobject]@{
         repo = $port; bash = "$git\bin\bash.exe"; ghidra_dir = $ghidra; sweep_dir = $tables
         log_dir = (Join-Path $local 'rac4-workbench\runs'); jobs = [Math]::Max(1, [Math]::Min(8, [Environment]::ProcessorCount)); extra_env = ''
-    }
+}
+if (-not $j) { $j = $new }
+foreach ($k in $new.PSObject.Properties) {
+    $folder = $k.Name -in 'repo', 'bash', 'ghidra_dir', 'sweep_dir'
+    if (-not $j.PSObject.Properties[$k.Name]) { $j | Add-Member $k.Name $k.Value }
+    elseif ($folder -and -not $again) { $j.($k.Name) = $k.Value }
 }
 $own = @("$($j.extra_env)" -split "`n" | Where-Object { $_ -and $_ -notmatch '^(PATH|JAVA_HOME|EE\w+_WSL_DISTRO)=' })
 $j.extra_env = (@($wslLines) + $own) -join "`n"
@@ -298,7 +311,10 @@ try {
     Test-Step 'the draft and permuter tools' { & $vpy tools\permuter.py --help; if ($LASTEXITCODE -eq 0) { & $vpy -c "import sys; sys.path.insert(0, 'tools'); import ghidra_bulk_prep as g; sys.exit(not (g.TABLES / 'main.c').is_file())" } }
     Test-Step 'Git' { & "$git\cmd\git.exe" -C $port rev-parse --git-dir }
     Test-Step 'Java for Ghidra' { & "$jdk\bin\java.exe" -version }
-    Test-Step 'the US and PAL progress' { & $vpy tools\progress.py; if ($LASTEXITCODE -eq 0) { & $vpy tools\progress.py --version pal } }
+    if ($olderPorts) {
+        Test-Step 'your matches from before, kept' { $o = & $vpy (Join-Path $wb 'keep_progress.py') --to $port --from @olderPorts; $o; $o | Out-Host }
+    }
+    Test-Step 'the US and PAL progress, counted again' { & $vpy tools\progress.py --write; if ($LASTEXITCODE -eq 0) { & $vpy tools\progress.py --version pal --write } }
     Test-Step 'the main PS2 compiler' { & "$git\bin\bash.exe" tools/cc.sh src/core/0011A180.c build/tmp/setup_check.o }
     Test-Step 'a compiled function against the game' { $env:RAC_VERSION = 'us'; $o = & $vpy tools\check_func.py func_0011A180 src/core/0011A180.c; $o; if ("$o" -notmatch 'MATCH') { $global:LASTEXITCODE = 1 } }
     if ($wslOk) {

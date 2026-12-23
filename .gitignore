@@ -1,3 +1,6 @@
+# Rust build artifacts (rebuild with: cargo build --release, or install.ps1)
+/target/
+
 # Never commit dumps, ROMs, or anything extracted from the original disc.
 baserom*/
 
