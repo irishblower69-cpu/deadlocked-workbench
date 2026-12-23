@@ -5,6 +5,7 @@
 //! planning and claims, the OpenRAC-side checks, and a live log of every command.
 
 mod audit;
+mod batch;
 mod jobs;
 mod repo;
 mod settings;
@@ -235,6 +236,7 @@ enum Tab {
     Deps,
     Tools,
     Guides,
+    Batch,
     Console,
 }
 
@@ -407,6 +409,8 @@ struct App {
     // cross-port tab: donor matcher output + function query
     cross_out: String,
     cross_query: String,
+    // batch tab: one operation over many files, in its own worker threads
+    batch: batch::Batch,
 }
 
 impl App {
@@ -427,6 +431,7 @@ impl App {
             last: None,
             tab: Tab::Setup,
             last_tab: Tab::Setup,
+            batch: batch::Batch::default(),
             deps_cache: None,
             scan: Arc::new(Mutex::new(Scan { rows: Vec::new(), busy: false, gen: 0, again: false })),
             rows: Vec::new(),
@@ -706,6 +711,11 @@ impl App {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        // a batch works in its own threads: take what it finished, keep watching while it runs
+        self.batch.poll(&self.log);
+        if self.batch.running {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
         {
             let g = self.scan.lock().unwrap();
             if g.gen != self.rows_gen {
@@ -1557,6 +1567,12 @@ impl App {
                 ui.separator();
             }
         });
+    }
+
+    /// The batch processor: pick a folder, a file pattern and an operation and it
+    /// works the whole list with several threads, checkpointing each finished file.
+    fn batch_tab(&mut self, ui: &mut egui::Ui) {
+        self.batch.tab(ui, &self.log);
     }
 
     /// The tool reference: what every repo tool the workbench drives does, its
@@ -5191,6 +5207,7 @@ impl App {
         ui.selectable_value(&mut self.tab, Tab::Deps, "Dependencies");
                 ui.selectable_value(&mut self.tab, Tab::Tools, "Tools");
                 ui.selectable_value(&mut self.tab, Tab::Guides, "Guides");
+                ui.selectable_value(&mut self.tab, Tab::Batch, "Batch");
                 ui.selectable_value(&mut self.tab, Tab::Console, "Console");
             });
         });
@@ -5238,6 +5255,7 @@ impl App {
                 Tab::Deps => self.deps_tab(ui),
                 Tab::Tools => self.tools_tab(ui),
                 Tab::Guides => self.guides_tab(ui),
+                Tab::Batch => self.batch_tab(ui),
                 Tab::Console => self.console_tab(ui),
             });
         });

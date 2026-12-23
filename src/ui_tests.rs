@@ -72,7 +72,7 @@ fn levels_fit() {
 fn overflow_report() {
     let Some(mut app) = app() else { return };
     let size = vec2(1300.0, 820.0);
-    let tabs = [(Tab::Setup, "Setup"), (Tab::Progress, "Progress"), (Tab::Functions, "Functions"), (Tab::CCode, "CCode"), (Tab::Upstream, "Upstream"), (Tab::Found, "Found"), (Tab::Try, "Try"), (Tab::Waves, "Waves"), (Tab::Claims, "Claims"), (Tab::Checks, "Checks"), (Tab::Ghidra, "Ghidra"), (Tab::Agent, "Agent"), (Tab::Crossport, "Crossport"), (Tab::Recomp, "Recomp"), (Tab::Deps, "Deps"), (Tab::Console, "Console")];
+    let tabs = [(Tab::Setup, "Setup"), (Tab::Progress, "Progress"), (Tab::Functions, "Functions"), (Tab::CCode, "CCode"), (Tab::Upstream, "Upstream"), (Tab::Found, "Found"), (Tab::Try, "Try"), (Tab::Waves, "Waves"), (Tab::Claims, "Claims"), (Tab::Checks, "Checks"), (Tab::Ghidra, "Ghidra"), (Tab::Agent, "Agent"), (Tab::Crossport, "Crossport"), (Tab::Recomp, "Recomp"), (Tab::Deps, "Deps"), (Tab::Batch, "Batch"), (Tab::Console, "Console")];
     for (tab, name) in tabs {
         let ctx = egui::Context::default();
         app.tab = tab;
@@ -209,5 +209,54 @@ fn small_window_c() {
 }
 #[test]
 fn small_window_d() {
-    small_window(&[Tab::Deps, Tab::Tools, Tab::Guides, Tab::Console]);
+    small_window(&[Tab::Deps, Tab::Tools, Tab::Guides, Tab::Batch, Tab::Console]);
+}
+
+/// The batch tab runs its own threads: a run needs a folder, and must say so
+/// instead of starting an empty batch.
+#[test]
+fn batch_tab_refuses_a_folder_it_does_not_have() {
+    let Some(mut app) = app() else { return };
+    let ctx = egui::Context::default();
+    let size = vec2(1300.0, 820.0);
+    app.tab = Tab::Batch;
+    app.batch.source.clear(); // whatever the last window remembered
+    frame(&mut app, &ctx, size, vec![]);
+    click(&mut app, &ctx, size, "Run batch", 395.0);
+    assert!(!app.batch.running, "a batch started without a folder");
+    assert!(app.batch.status.contains("not started"), "{}", app.batch.status);
+}
+
+/// The button really works: the tab runs a folder of files through its own
+/// threads, writes the converted copies, and the window keeps drawing over it.
+#[test]
+fn batch_tab_runs_a_real_folder() {
+    let Some(mut app) = app() else { return };
+    let root = std::env::temp_dir().join(format!("rac4-batch-ui-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (src, out) = (root.join("in"), root.join("out"));
+    std::fs::create_dir_all(src.join("sub")).unwrap();
+    for i in 0..25 {
+        let name = if i % 5 == 0 { format!("sub\\v{i:02}.c") } else { format!("u{i:02}.c") };
+        std::fs::write(src.join(name), b"line  \r\n").unwrap();
+    }
+    let ctx = egui::Context::default();
+    let size = vec2(1300.0, 820.0);
+    app.tab = Tab::Batch;
+    app.batch.source = src.display().to_string();
+    app.batch.out = out.display().to_string();
+    app.batch.pattern = "*.c".into();
+    app.batch.op = batch::Op::ToLf;
+    app.batch.workers = 4;
+    app.batch.recursive = true;
+    click(&mut app, &ctx, size, "Run batch", 395.0);
+    assert!(app.batch.running, "the button did not start a batch");
+    wait(&mut app, &ctx, "the batch", |a| !a.batch.running);
+    assert_eq!(app.batch.found, 25);
+    assert_eq!(app.batch.ok, 25, "{:?}", app.batch.results.iter().filter(|i| i.status != "wrote").map(|i| &i.detail).collect::<Vec<_>>());
+    assert_eq!(batch::list_files(&out, "*.c", true).len(), 25, "every copy is on disk");
+    assert_eq!(std::fs::read(out.join("u01.c")).unwrap(), b"line  \n", "the copy has LF endings");
+    assert_eq!(std::fs::read(src.join("u01.c")).unwrap(), b"line  \r\n", "the input was left alone");
+    assert!(!out.join("batch-checkpoint.json").exists(), "a finished run clears its checkpoint");
+    let _ = std::fs::remove_dir_all(&root);
 }
