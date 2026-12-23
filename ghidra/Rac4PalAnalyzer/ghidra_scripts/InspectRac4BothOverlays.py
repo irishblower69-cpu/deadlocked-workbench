@@ -21,9 +21,16 @@ def workbench():
     """The Workbench's settings: they hold where this PC keeps the project and the tables."""
     try:
         with open(os.path.join(os.environ["APPDATA"], "rac4-workbench", "settings.json"), encoding="utf-8-sig") as f:
-            return json.load(f)
+            saved = json.load(f)
     except (KeyError, OSError, ValueError):
         return {}
+    # its folders are written as pointers: %USERPROFILE%\\Desktop\\..., or %REPO% for the port's own folder
+    def folder(path):
+        for name in ("LOCALAPPDATA", "APPDATA", "USERPROFILE", "ProgramFiles"):
+            path = path.replace("%" + name + "%", os.environ.get(name, ""))
+        return path
+    repo = folder(saved.get("repo") or "")
+    return {k: folder((saved.get(k) or "").replace("%REPO%", repo)) for k in ("repo", "sweep_dir")}
 
 
 # The list: None reads the Workbench's own check\found.tsv for the open program's disc. Or a path to

@@ -44,7 +44,7 @@ pub fn default_bash() -> String {
         }
     }
     let found = roots.into_iter().map(|r| r.join("Git").join("bin").join("bash.exe")).find(|p| p.is_file());
-    found.map(|p| p.display().to_string()).unwrap_or_else(|| r"C:\Program Files\Git\bin\bash.exe".to_string())
+    found.map(|p| p.display().to_string()).unwrap_or_else(|| "bash".to_string())
 }
 
 /// Folder of the optional recompiler projects, if this PC has them.
@@ -89,6 +89,69 @@ fn repair_venv(cfg: &Path, python: &Path) {
     }
     let p = python.display();
     let _ = std::fs::write(cfg, format!("home = {p}\r\ninclude-system-site-packages = false\r\nversion = 3.12.10\r\nexecutable = {p}\\python.exe\r\n"));
+}
+
+/// The folders a saved path may start with, as pointers instead of this PC's own paths. The first
+/// that fits is written, so the port's folder comes before the user's.
+fn pointers(repo: &str) -> Vec<(&'static str, String)> {
+    let mut all = vec![("%REPO%", repo.trim_end_matches(['\\', '/']).to_string())];
+    for (name, var) in [
+        ("%LOCALAPPDATA%", "LOCALAPPDATA"),
+        ("%APPDATA%", "APPDATA"),
+        ("%USERPROFILE%", "USERPROFILE"),
+        ("%ProgramFiles%", "ProgramFiles"),
+    ] {
+        all.push((name, std::env::var(var).unwrap_or_default().trim_end_matches('\\').to_string()));
+    }
+    all.retain(|(_, dir)| !dir.is_empty());
+    all
+}
+
+/// `C:\Users\<name>\Desktop\x` as `%USERPROFILE%\Desktop\x`; anything else stays as it is.
+fn to_pointer(path: &str, all: &[(&str, String)]) -> String {
+    for (name, dir) in all {
+        if let (Some(start), Some(rest)) = (path.get(..dir.len()), path.get(dir.len()..)) {
+            if start.eq_ignore_ascii_case(dir) && (rest.is_empty() || rest.starts_with(['\\', '/'])) {
+                return format!("{name}{rest}");
+            }
+        }
+    }
+    path.to_string()
+}
+
+fn from_pointer(path: &str, all: &[(&str, String)]) -> String {
+    let hit = all.iter().find_map(|(name, dir)| path.strip_prefix(name).map(|rest| format!("{dir}{rest}")));
+    hit.unwrap_or_else(|| path.to_string())
+}
+
+/// Every setting that can hold a path, except the port's folder itself.
+fn paths_in(s: &mut Settings) -> Vec<&mut String> {
+    let mut all = vec![
+        &mut s.python, &mut s.bash, &mut s.overlays, &mut s.log_dir, &mut s.game_dir,
+        &mut s.game_selected, &mut s.ghidra_dir, &mut s.ghidra_elf, &mut s.sweep_dir,
+    ];
+    all.extend(s.tool_sw.values_mut().map(|w| &mut w.value));
+    all
+}
+
+/// The settings as they are written to the file: no folder or user name of this PC in them.
+fn with_pointers(s: &Settings) -> Settings {
+    let (mut out, all) = (s.clone(), pointers(&s.repo));
+    out.repo = to_pointer(&s.repo, &all[usize::from(!s.repo.is_empty())..]);
+    for p in paths_in(&mut out) {
+        *p = to_pointer(p, &all);
+    }
+    out
+}
+
+/// The settings as the Workbench uses them: this PC's real folders.
+fn with_folders(mut s: Settings) -> Settings {
+    s.repo = from_pointer(&s.repo, &pointers(""));
+    let all = pointers(&s.repo);
+    for p in paths_in(&mut s) {
+        *p = from_pointer(p, &all);
+    }
+    s
 }
 
 /// Settings can come from another PC, or from before the folders were moved. A saved path that is
@@ -241,6 +304,7 @@ pub fn load() -> Settings {
     let mut s: Settings = std::fs::read_to_string(settings_path())
         .ok()
         .and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok())
+        .map(with_folders)
         .unwrap_or_default();
     repair(&mut s);
     s
@@ -251,7 +315,7 @@ pub fn save(s: &Settings) {
     if let Some(d) = p.parent() {
         let _ = std::fs::create_dir_all(d);
     }
-    if let Ok(t) = serde_json::to_string_pretty(s) {
+    if let Ok(t) = serde_json::to_string_pretty(&with_pointers(s)) {
         let _ = std::fs::write(&p, t);
     }
 }
@@ -303,5 +367,29 @@ impl Settings {
     /// Set a switch's on/value, keeping the map tidy.
     pub fn set_sw(&mut self, key: &str, state: SwitchState) {
         self.tool_sw.insert(key.to_string(), state);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_paths_name_no_folder_of_this_pc() {
+        let user = std::env::var("USERPROFILE").unwrap();
+        let mut s = Settings { repo: format!(r"{user}\Desktop\{REPO_NAME}"), ..Default::default() };
+        s.game_dir = format!(r"{}\baserom", s.repo);
+        s.sweep_dir = format!(r"{user}\rac4_iso\func_inventory");
+        s.overlays = format!(r"{}2\overlays", s.repo); // another folder that only starts alike
+        s.set_sw("t.map", SwitchState { on: true, value: format!(r"{}\config\us\map.tsv", s.repo) });
+        s.set_sw("t.plain", SwitchState { on: true, value: "engine core".into() });
+        let saved = with_pointers(&s);
+        assert_eq!(saved.repo, format!(r"%USERPROFILE%\Desktop\{REPO_NAME}"));
+        assert_eq!(saved.game_dir, r"%REPO%\baserom");
+        assert_eq!(saved.sw_val("t.map"), r"%REPO%\config\us\map.tsv");
+        assert_eq!(saved.overlays, format!(r"%USERPROFILE%\Desktop\{REPO_NAME}2\overlays"));
+        assert!(!serde_json::to_string(&saved).unwrap().contains(&user.replace('\\', r"\\")));
+        assert!(with_folders(saved) == s);
+        assert!(with_folders(s.clone()) == s); // files saved before this still load
     }
 }

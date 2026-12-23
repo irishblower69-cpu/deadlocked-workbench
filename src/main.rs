@@ -5032,8 +5032,7 @@ fn detect_ghidra() -> String {
         bases.push(up.join("OneDrive").join("Desktop"));
         bases.push(up.join("Desktop"));
     }
-    bases.push(PathBuf::from(r"C:\Program Files"));
-    bases.push(PathBuf::from(r"C:\Program Files (x86)"));
+    bases.extend(["ProgramFiles", "ProgramFiles(x86)"].iter().filter_map(std::env::var_os).map(PathBuf::from));
     let mut found: Vec<PathBuf> = Vec::new();
     for base in &bases {
         if !base.is_dir() {

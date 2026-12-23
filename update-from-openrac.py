@@ -29,7 +29,7 @@ MAPS = ("config/us/map.tsv", "config/pal/map.tsv")
 def settings_repo():
     try:
         p = Path(os.environ["APPDATA"]) / "rac4-workbench" / "settings.json"
-        return json.loads(p.read_text("utf-8-sig"))["repo"]
+        return os.path.expandvars(json.loads(p.read_text("utf-8-sig"))["repo"])   # %USERPROFILE%\...
     except (KeyError, OSError, ValueError):
         return str(home_of("ratchet-deadlock-port") / "ratchet-deadlock-port")
 
