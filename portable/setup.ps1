@@ -219,7 +219,8 @@ $env:WSL_UTF8 = '1'
 $wslOk = $false; $wslWhy = 'WSL is not installed on this PC.'
 $ErrorActionPreference = 'Continue'
 function Test-Distro([string]$name) {
-    & wsl.exe -d $name -e /bin/sh -c 'exit 0' 2>$null | Out-Null
+    # The compilers write to its /tmp: a damaged disk starts, but read-only.
+    & wsl.exe -d $name -e /bin/sh -c 'f=$(mktemp) && rm $f' 2>$null | Out-Null
     $LASTEXITCODE -eq 0
 }
 if (Get-Command wsl.exe -ErrorAction SilentlyContinue) {

@@ -44,6 +44,25 @@ def matched(table):
     return out
 
 
+def names_now(port: Path, v: str):
+    """{place: the name the catalogue of PORT has for the function there}: names change between catalogues."""
+    out = {}
+    for prog, sec, at, size, *_ in rows(port / f"config/{v}/inventory.tsv")[1]:
+        out[f"{prog}:{sec}:{at}:{size}"] = "func_" + at if prog == "main" else None
+    for name, _, size, _, _, _, at, *_ in rows(port / f"config/{v}/functions.tsv")[1]:
+        for level, a in (x.split(":") for x in at.split(",") if ":" in x):
+            out[f"level_{level}:.text:{a}:{size}"] = name
+    return {k: n for k, n in out.items() if n}
+
+
+def renamed(row, names):
+    """ROW with the catalogue names of today; as it is when a place is not in the catalogue."""
+    if row[2] != "match" or len(row) < 5:
+        return row
+    found = [names.get(x) for x in row[4].split(",") if not x.startswith("frontbin:")]
+    return row if not found or None in found else [*row[:3], ",".join(dict.fromkeys(found)), *row[4:]]
+
+
 class Refused(RuntimeError):
     """The recount failed; .files are the C files it names."""
 
@@ -74,8 +93,8 @@ def carry(old: Path, new: Path, preview: bool, leave=frozenset()):
         gained = any(theirs[v].get(f, set()) - have[v] for v in MAPS)
         if (new / f).is_file():
             good = gained and all(ours[v].get(f, set()) <= theirs[v].get(f, set()) for v in MAPS)
-        else:   # a function some other file matches must not be counted twice
-            good = gained and not any(theirs[v].get(f, set()) & have[v] for v in MAPS)
+        else:   # one disc may have it from another file already: the reports count each function once
+            good = gained
         if good:
             take.append(f)
             for v in MAPS:
@@ -89,7 +108,8 @@ def carry(old: Path, new: Path, preview: bool, leave=frozenset()):
             shutil.copyfile(old / f, new / f)
         for v, p in MAPS.items():
             notes, table = now[v]
-            add = [r for r in was[v] if r[1] in take]
+            names = names_now(new, v)
+            add = [renamed(r, names) for r in was[v] if r[1] in take]
             table = sorted([r for r in table if r[1] not in take] + add, key=lambda r: (r[0], r[1]))
             (new / p).write_text("\n".join(notes + ["\t".join(r) for r in table]) + "\n", encoding="utf-8", newline="\n")
         recount(new)
