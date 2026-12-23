@@ -25,8 +25,23 @@ pub fn places() -> Vec<PathBuf> {
     all
 }
 
+/// The port's folder, whatever it is called. A leftover folder with only some of its parts is not one.
+fn is_port(p: &Path) -> bool {
+    p.join("config").join("us").join("levels.tsv").is_file() && p.join("tools").join("progress.py").is_file()
+}
+
+/// Around the Workbench (which may also sit inside the port), then on the Desktop: under its usual
+/// name first, else any folder that is a port with its Python set up.
 pub fn default_repo() -> PathBuf {
-    let found = places().into_iter().map(|p| p.join(REPO_NAME)).find(|p| p.join("tools").is_dir());
+    for p in places() {
+        for dir in [p.clone(), p.join(REPO_NAME)] {
+            if is_port(&dir) {
+                return dir;
+            }
+        }
+    }
+    let below = |p: PathBuf| std::fs::read_dir(p).into_iter().flatten().flatten().map(|e| e.path());
+    let found = places().into_iter().flat_map(below).find(|d| is_port(d) && d.join("venv").is_dir());
     found.unwrap_or_else(|| home().join("Desktop").join(REPO_NAME))
 }
 
@@ -158,7 +173,7 @@ fn with_folders(mut s: Settings) -> Settings {
 /// gone is looked up in the project folder found now; failing that it goes back to the default.
 pub fn repair(s: &mut Settings) {
     let old = s.repo.trim_end_matches(['\\', '/']).to_string();
-    if !Path::new(&old).join("tools").is_dir() {
+    if !is_port(Path::new(&old)) {
         let now = default_repo();
         if now.is_dir() || old.is_empty() {
             s.repo = now.display().to_string();

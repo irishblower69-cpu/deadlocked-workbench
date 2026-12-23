@@ -2893,8 +2893,10 @@ impl App {
                     )
                     .desired_width(w)
                     .text(format!(
-                        "{} / {}",
-                        u.overall.matched_functions, u.overall.total_functions
+                        "{} of {} matched · {} left",
+                        u.overall.matched_functions,
+                        u.overall.total_functions,
+                        u.overall.total_functions.saturating_sub(u.overall.matched_functions)
                     )),
                 );
             });
@@ -2907,8 +2909,10 @@ impl App {
                     )
                     .desired_width(w)
                     .text(format!(
-                        "{} / {}",
-                        p.overall.matched_functions, p.overall.total_functions
+                        "{} of {} matched · {} left",
+                        p.overall.matched_functions,
+                        p.overall.total_functions,
+                        p.overall.total_functions.saturating_sub(p.overall.matched_functions)
                     )),
                 );
             });
@@ -2919,7 +2923,7 @@ impl App {
             let tt: usize = self.levels.iter().map(|l| l.total).sum();
             ui.label(
                 RichText::new(format!(
-                    "Level inventory — {:.1}% of discovered functions have source",
+                    "Levels — {:.1}% matched (a shared function counts in every level that has it)",
                     100.0 * tm as f64 / tt.max(1) as f64
                 ))
                 .strong(),
@@ -2928,7 +2932,7 @@ impl App {
             ui.add(
                 egui::ProgressBar::new((tm as f64 / tt.max(1) as f64) as f32)
                     .desired_width(w)
-                    .text(format!("{} of {} matched, {} open", tm, tt, tt - tm)),
+                    .text(format!("{} of {} matched, {} left", tm, tt, tt - tm)),
             );
             ui.scope(|ui| {
                 for l in &self.levels {
@@ -2940,7 +2944,7 @@ impl App {
                         ui.add(
                             egui::ProgressBar::new((l.matched as f64 / l.total.max(1) as f64) as f32)
                                 .desired_width(w)
-                    .text(format!("{}/{}", l.matched, l.total)),
+                    .text(format!("{} matched · {} left", l.matched, l.total.saturating_sub(l.matched))),
                         );
                     });
                 }
@@ -2955,7 +2959,7 @@ impl App {
             ui.label(
                 RichText::new(
                     "Level map — every Ratchet: Deadlocked level and how much of it is decompiled. \
-                     'open' = functions the level carries that have no source yet (shared functions count per level).",
+                     'left' = functions the level carries that are not matched yet (shared functions count per level).",
                 )
                 .weak(),
             );
@@ -2977,7 +2981,7 @@ impl App {
         let mat: usize = self.levels.iter().map(|l| l.matched).sum();
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(format!("{} levels", self.levels.len())).strong());
-            ui.label(RichText::new(format!("functions {} matched / {} total ({} open)", mat, tot, tot.saturating_sub(mat))).strong());
+            ui.label(RichText::new(format!("functions {} matched / {} total ({} left)", mat, tot, tot.saturating_sub(mat))).strong());
             if let Some(d) = self.lv_disc {
                 ui.label(RichText::new(format!("· {} discovered (inventory)", d)).strong());
             }
@@ -2997,7 +3001,7 @@ impl App {
         let char_w = ui.fonts(|f| f.glyph_width(&egui::FontId::monospace(egui::TextStyle::Small.resolve(ui.style()).size), 'M'));
         let gaps = 2.0 * ui.spacing().item_spacing.x + ui.spacing().scroll.bar_width + 14.0;
         let name_w = (((ui.available_width() - BAR - LIST - gaps) / char_w) as usize).saturating_sub(46).clamp(8, 42);
-        header(ui, &[(6, "level"), (name_w, "directory"), (8, "text"), (7, "funcs"), (7, "match"), (7, "open"), (6, "%")]);
+        header(ui, &[(6, "level"), (name_w, "directory"), (8, "text"), (7, "funcs"), (7, "match"), (7, "left"), (6, "%")]);
         egui::ScrollArea::vertical().max_height(300.0).auto_shrink([false, false]).show(ui, |ui| {
             for l in &self.levels {
                 let open = l.total.saturating_sub(l.matched);
@@ -4477,10 +4481,29 @@ fn list(a: &[&str]) -> Vec<String> {
 /// `config/overlays.tsv` for the level list, `config/overlay_functions.tsv` for
 /// which functions each level carries (the `levels` column — a shared function
 /// counts toward every level it lists), and scans `src/overlays` for the `.c`
-/// files that already exist. One row per level; open = total - matched. When
-/// the full per-level inventory TSV exists in `sweep_dir`, that is the
-/// denominator instead: total = every discovered function of the level.
+/// files that already exist. One row per level; open = total - matched. The
+/// repo's own catalogue and match map come first; the per-level inventory TSV
+/// in `sweep_dir` is used only for a repo without them.
 fn compute_levels(root: &Path, sweep_dir: &str, ver: &str) -> Vec<LevelRow> {
+    // this disc's own catalogue and match map, the tables progress.py counts from: they know every
+    // level a shared function is in. The sweep below credits it only to the levels its map row names.
+    let fns = repo::level_functions(root, ver);
+    if fns.values().any(|v| !v.is_empty()) {
+        return repo::level_programs(root, ver)
+            .into_iter()
+            .map(|l| {
+                let of = fns.get(&l.copy_of).map(Vec::as_slice).unwrap_or(&[]);
+                LevelRow {
+                    id: format!("L{:02}", l.number),
+                    name: l.dir,
+                    text_size: l.text_size,
+                    total: of.len(),
+                    matched: of.iter().filter(|(_, f)| f.status == "match").count(),
+                }
+            })
+            .collect();
+    }
+
     // the full per-level inventory (tools/inventory.py rules over the level
     // ELFs) is the denominator when its TSV exists: total = every discovered
     // function of the level, matched = those that already have a .c
@@ -4519,7 +4542,6 @@ fn compute_levels(root: &Path, sweep_dir: &str, ver: &str) -> Vec<LevelRow> {
             }
         }
     }
-    let mut have_inv = false;
     if let Ok(txt) = std::fs::read_to_string(&p) {
         for line in txt.lines() {
             if line.is_empty() || line.starts_with('#') {
@@ -4539,25 +4561,6 @@ fn compute_levels(root: &Path, sweep_dir: &str, ver: &str) -> Vec<LevelRow> {
                 *inv_mat.entry(lv).or_insert(0) += 1;
             }
         }
-        have_inv = true;
-    }
-
-    // no sweep: this disc's own catalogue and match map, the tables progress.py counts from
-    if !have_inv {
-        let fns = repo::level_functions(root, ver);
-        return repo::level_programs(root, ver)
-            .into_iter()
-            .map(|l| {
-                let of = fns.get(&l.copy_of).map(Vec::as_slice).unwrap_or(&[]);
-                LevelRow {
-                    id: format!("L{:02}", l.number),
-                    name: l.dir,
-                    text_size: l.text_size,
-                    total: of.len(),
-                    matched: of.iter().filter(|(_, f)| f.status == "match").count(),
-                }
-            })
-            .collect();
     }
 
     // one row per level listed in overlays.tsv
@@ -4585,16 +4588,12 @@ fn compute_levels(root: &Path, sweep_dir: &str, ver: &str) -> Vec<LevelRow> {
     rows
 }
 
-/// One level's functions: the sweep's inventory when it exists, else the repo's own
-/// catalogue for this disc, each function labelled matched / near / asm.
+/// One level's functions: the repo's own catalogue for this disc, each function labelled
+/// matched / near / asm, else the sweep's inventory.
 fn load_level(root: &Path, dir: &str, ver: &str, id: &str) -> Vec<GhidraFn> {
-    let swept = load_sweep(dir, ver, id);
-    if !swept.is_empty() {
-        return swept;
-    }
     let n: u32 = id.trim_start_matches('L').parse().unwrap_or(0);
     let program = repo::level_programs(root, ver).iter().find(|l| l.number == n).map_or(n, |l| l.copy_of);
-    repo::level_functions(root, ver)
+    let own: Vec<GhidraFn> = repo::level_functions(root, ver)
         .remove(&program)
         .unwrap_or_default()
         .into_iter()
@@ -4605,7 +4604,8 @@ fn load_level(root: &Path, dir: &str, ver: &str, id: &str) -> Vec<GhidraFn> {
             size: f.size as u64,
             struct_hash: format!("{} · {}", f.area, f.status),
         })
-        .collect()
+        .collect();
+    if own.is_empty() { load_sweep(dir, ver, id) } else { own }
 }
 
 /// Load one level's full function inventory. Prefers the repo-proven discovery
@@ -5167,4 +5167,26 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     eframe::run_native("Rac4 Workbench", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}
+
+#[cfg(test)]
+mod level_tests {
+    use super::compute_levels;
+    use std::path::Path;
+
+    /// RAC4_PORT=<port folder> cargo test every_level -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn every_level_is_listed_with_its_shared_functions() {
+        let root = std::env::var("RAC4_PORT").expect("RAC4_PORT names the port folder");
+        for ver in ["us", "pal"] {
+            let rows = compute_levels(Path::new(&root), "", ver);
+            let table = std::fs::read_to_string(Path::new(&root).join("config").join(ver).join("levels.tsv")).unwrap();
+            assert_eq!(rows.len(), table.lines().filter(|l| !l.is_empty() && !l.starts_with('#')).count());
+            for l in &rows {
+                println!("{ver} {} {} {} matched {} left", l.id, l.name, l.matched, l.total - l.matched);
+                assert!(l.total > 1000 && l.matched > l.total / 2, "{} {}", ver, l.id);
+            }
+        }
+    }
 }

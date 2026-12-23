@@ -26,7 +26,7 @@ import zipfile
 import zlib
 from pathlib import Path
 
-from places import home_of
+from places import home_of, port_folder
 
 HERE = Path(__file__).resolve().parent
 BASE = HERE.parent
@@ -151,10 +151,10 @@ def stale(commit, shared, repo):
     inside = {n.removeprefix("rac4-workbench/"): c for n, c in packed(one).items()
               if n.startswith("rac4-workbench/") and not n.startswith("rac4-workbench/.git/")}
     out += [f"{one}: {f}" for f in sorted(files.keys() | inside.keys()) if files.get(f) != inside.get(f)]
-    two, port_in = shared / "packages/2-port.zip", home_of("ratchet-deadlock-port")
+    two, port = shared / "packages/2-port.zip", port_folder()
     inside = packed(two)
-    out += [f"{two}: {p.relative_to(port_in).as_posix()}" for p in sorted(port_in.glob("ratchet-deadlock-port/tools/*.*"))
-            if p.suffix in (".py", ".sh") and inside.get(p.relative_to(port_in).as_posix()) != zlib.crc32(p.read_bytes())]
+    out += [f"{two}: tools/{p.name}" for p in sorted(port.glob("tools/*.*"))
+            if p.suffix in (".py", ".sh") and inside.get(f"ratchet-deadlock-port/tools/{p.name}") != zlib.crc32(p.read_bytes())]
     listed = dict(reversed(l.split(maxsplit=1)) for l in (shared / SUMS).read_text("utf-8-sig").splitlines() if l.strip())
     for name in ("1-workbench.zip", "2-port.zip"):
         with open(shared / "packages" / name, "rb") as f:

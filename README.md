@@ -25,8 +25,8 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 
 ## On another PC
 
-Nothing is tied to one PC or user name. The Workbench looks for `ratchet-deadlock-port`, Ghidra and the
-Ghidra tables beside its own folder first, then on the user's Desktop; uses the Python, Git and Java in
+Nothing is tied to one PC or user name. The Workbench looks for the port (under any folder name, and also
+around itself), Ghidra and the Ghidra tables beside its own folder first, then on the user's Desktop; uses the Python, Git and Java in
 `runtime` when that folder is there; and replaces saved paths that no longer exist. The project's venv is
 pointed at the bundled Python at start, so all the folders can be moved together. The one limit: the
 PS2 compilers do not run from a path with a space or an accented letter in it.

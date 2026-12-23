@@ -4,11 +4,15 @@
 #                       when the user name has a space or an accented letter in it)
 #   -DataRoot <folder>  use this folder in place of AppData (for testing)
 #   -NoShortcut         do not create shortcuts or change PATH
+#   -NoDependencies     do not install what this PC is missing (WSL 2, Rust, Microsoft's C++ build tools)
+#   -ListDependencies   only say what this PC has and what would be installed, then stop
 #   -WslName <name>     name of the small Linux system, if one has to be added
 param(
     [string]$Dest = '',
     [string]$DataRoot = '',
     [switch]$NoShortcut,
+    [switch]$NoDependencies,
+    [switch]$ListDependencies,
     [string]$WslName = 'rac4-workbench',
     [switch]$ForceWsl
 )
@@ -20,7 +24,87 @@ $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
 if (-not [Environment]::Is64BitOperatingSystem) { throw 'This needs 64-bit Windows.' }
 if (-not (Test-Path $tar)) { throw 'This needs Windows 10 (version 1803) or newer.' }
-if (-not $DataRoot -and (Get-Process 'Rac4 Workbench' -ErrorAction SilentlyContinue)) { throw 'Close Rac4 Workbench, then run this again.' }
+if (-not $DataRoot -and -not $ListDependencies -and (Get-Process 'Rac4 Workbench' -ErrorAction SilentlyContinue)) { throw 'Close Rac4 Workbench, then run this again.' }
+
+# What the packages cannot carry, because Windows itself has to install it. Python, Git and Java are in them.
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+$rustUrl = 'https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe'
+$vsUrl = 'https://aka.ms/vs/17/release/vs_BuildTools.exe'
+
+function Test-Wsl {
+    if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) { return $false }
+    $ErrorActionPreference = 'Continue'
+    & wsl.exe --version 2>$null | Out-Null  # the wsl.exe that comes with Windows fails this until WSL is installed
+    $LASTEXITCODE -eq 0
+}
+function Test-Virtualization {
+    if ((Get-CimInstance Win32_ComputerSystem).HypervisorPresent) { return $true }
+    @(Get-CimInstance Win32_Processor | Where-Object VirtualizationFirmwareEnabled).Count -gt 0
+}
+function Test-Rust {
+    $cargo = if ($env:CARGO_HOME) { Join-Path $env:CARGO_HOME 'bin\cargo.exe' } else { Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe' }
+    [bool](Get-Command cargo.exe -ErrorAction SilentlyContinue) -or (Test-Path $cargo)
+}
+function Test-CppTools {
+    $where = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    if (-not (Test-Path $where)) { return $false }
+    [bool](& $where -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)
+}
+# Downloads an installer and gives its path, but only when it is the publisher's own file.
+function Get-Installer([string]$url, [string]$name, [string]$sha256Url, [string]$signer) {
+    $dir = Join-Path ([IO.Path]::GetTempPath()) "rac4-setup-$stamp"
+    New-Item -ItemType Directory -Force $dir | Out-Null
+    $file = Join-Path $dir $name
+    $ProgressPreference = 'SilentlyContinue'
+    Invoke-WebRequest -UseBasicParsing $url -OutFile $file
+    if ($sha256Url) {
+        $said = (Invoke-WebRequest -UseBasicParsing $sha256Url).Content
+        if ($said -is [byte[]]) { $said = [Text.Encoding]::ASCII.GetString($said) }
+        if ($said.Trim().Split(' ')[0] -ne (Get-FileHash $file -Algorithm SHA256).Hash) { throw "$name does not have the checksum its publisher gives." }
+    }
+    if ($signer) {
+        $sig = Get-AuthenticodeSignature $file
+        if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch $signer) { throw "$name is not signed by its publisher." }
+    }
+    $file
+}
+function Install-Dependency([string]$what, [scriptblock]$do) {
+    Write-Host "Installing $what ..."
+    try { & $do; Write-Host "  installed $what" -ForegroundColor Green }
+    catch { Write-Host "  $what was not installed: $($_.Exception.Message)" -ForegroundColor Yellow }
+}
+
+$restart = $false
+$has = [ordered]@{ 'WSL 2 (for the Linux compilers)' = Test-Wsl; 'Rust (to rebuild the Workbench)' = Test-Rust; "Microsoft's C++ build tools (to rebuild the Workbench)" = Test-CppTools }
+foreach ($k in $has.Keys) { Write-Host ('{0,-10}{1}' -f $(if ($has[$k]) { 'have' } else { 'missing' }), $k) }
+if ($ListDependencies) {
+    if (-not (Test-Virtualization)) { Write-Host 'Virtualization is off in this PC''s BIOS; WSL 2 needs it on.' }
+    exit 0
+}
+if (-not $NoDependencies) {
+    if (-not (Test-Wsl)) {
+        Install-Dependency 'WSL 2 (Windows asks for permission)' {
+            $p = Start-Process wsl.exe -ArgumentList '--install', '--no-distribution' -Verb RunAs -Wait -PassThru
+            if ($p.ExitCode -notin 0, 3010) { throw "Windows gave code $($p.ExitCode)." }
+            $script:restart = $true
+        }
+    }
+    if (-not (Test-Rust)) {
+        Install-Dependency 'Rust' {
+            $f = Get-Installer $rustUrl 'rustup-init.exe' "$rustUrl.sha256" ''
+            $p = Start-Process $f -ArgumentList '-y', '--profile', 'minimal' -Wait -PassThru -NoNewWindow
+            if ($p.ExitCode) { throw "its installer gave code $($p.ExitCode)." }
+        }
+    }
+    if (-not (Test-CppTools)) {
+        Install-Dependency "Microsoft's C++ build tools (several GB; Windows asks for permission)" {
+            $f = Get-Installer $vsUrl 'vs_BuildTools.exe' '' 'O=Microsoft Corporation'
+            $p = Start-Process $f -ArgumentList '--passive', '--wait', '--norestart', '--add', 'Microsoft.VisualStudio.Workload.VCTools', '--includeRecommended' -Wait -PassThru
+            if ($p.ExitCode -notin 0, 3010) { throw "its installer gave code $($p.ExitCode)." }
+            if ($p.ExitCode -eq 3010) { $script:restart = $true }
+        }
+    }
+}
 
 # The PS2 compilers are from about 2000 and fail when their full path has a space or an accented letter.
 $plain = '^[A-Za-z0-9\\:._+~-]+$'
@@ -59,7 +143,7 @@ $free = (New-Object IO.DriveInfo ([IO.Path]::GetPathRoot($Dest))).AvailableFreeS
 if ($free -lt 25) { throw ('Not enough free space: {0:N0} GB free, 25 GB needed.' -f $free) }
 
 # Anything already there is kept under another name, never overwritten.
-foreach ($d in 'rac4-workbench', 'rac4-mcp', 'ratchet-deadlock-port', 'rac4-decomp-openrac', 'ghidra_12.1.2_PUBLIC') {
+foreach ($d in 'rac4-workbench', 'rac4-mcp', 'ratchet-deadlock-port', 'rac4-decomp-openrac', 'PS2Recomp-main', 'ghidra_12.1.2_PUBLIC') {
     $p = Join-Path $Dest $d
     if (Test-Path $p) {
         Rename-Item $p "$d.before-$stamp"
@@ -230,9 +314,10 @@ Write-Host ''
 if (-not $wslOk) {
     Write-Host $wslWhy -ForegroundColor Yellow
     Write-Host 'The Workbench runs without it, but about 2,800 C files use Sony''s Linux compilers and cannot be' -ForegroundColor Yellow
-    Write-Host 'compiled until WSL 2 works. To turn it on: enable virtualization (Intel VT-x or AMD SVM) in the' -ForegroundColor Yellow
-    Write-Host 'PC''s BIOS, open PowerShell as administrator, run   wsl --install --no-distribution' -ForegroundColor Yellow
-    Write-Host 'then restart and run this setup again. It keeps what is already installed.' -ForegroundColor Yellow
+    Write-Host 'compiled until WSL 2 works. If virtualization is off, turn it on in the PC''s BIOS (Intel VT-x or' -ForegroundColor Yellow
+    Write-Host 'AMD SVM); no program can do that for you. Then restart and run this setup again. It installs' -ForegroundColor Yellow
+    Write-Host 'WSL 2 itself and keeps what is already installed.' -ForegroundColor Yellow
 }
+if ($restart) { Write-Host 'Restart this PC, then run SETUP.cmd once more: it finishes the Linux compilers and keeps everything else.' -ForegroundColor Yellow }
 if ($bad) { Write-Host "$bad check(s) failed; see above." -ForegroundColor Red; exit 1 }
 Write-Host 'Done. Start Rac4 Workbench from the shortcut on your Desktop.' -ForegroundColor Green

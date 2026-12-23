@@ -18,7 +18,7 @@ import sys
 import zipfile
 from pathlib import Path
 
-from places import home_of
+from places import home_of, port_folder
 
 URL = "https://git.openrac.dev/OpenRAC/rac4-decomp.git"
 TOPS = ("src", "nonmatching", "include", "config", "tools")
@@ -31,7 +31,7 @@ def settings_repo():
         p = Path(os.environ["APPDATA"]) / "rac4-workbench" / "settings.json"
         return os.path.expandvars(json.loads(p.read_text("utf-8-sig"))["repo"])   # %USERPROFILE%\...
     except (KeyError, OSError, ValueError):
-        return str(home_of("ratchet-deadlock-port") / "ratchet-deadlock-port")
+        return str(port_folder())
 
 
 def git(clone, *args, data=None):
@@ -85,6 +85,22 @@ def upstream_files(clone, ref):
         blobs[oid] = raw[end + 1:end + 1 + int(size)]
         at = end + 2 + int(size)
     return {p: (o, lf(blobs[o])) for p, o in ids.items()}
+
+
+def past_files(clone, ref):
+    """Every (path, blob) OpenRAC ever had. The path counts: a file of yours can hold the same C as OpenRAC's file for the
+    other disc, and must not be taken for an old copy of that one."""
+    raw = git(clone, "log", "-m", "-z", "--raw", "--no-abbrev", "--no-renames", "--format=", ref, "--", *TOPS).decode("utf-8", "replace").split("\0")
+    found, i = set(), 0
+    while i + 1 < len(raw):
+        meta = raw[i].strip()
+        if not meta.startswith(":"):
+            i += 1
+            continue
+        old, new = meta.split()[2:4]
+        found.update({(raw[i + 1], old), (raw[i + 1], new)})
+        i += 2
+    return found
 
 
 def port_files(port):
@@ -160,7 +176,7 @@ def main():
     ref = fetch(clone)
     print("Comparing functions ...", flush=True)
     theirs, ours = upstream_files(clone, ref), port_files(port)
-    history = {l[:40] for l in git(clone, "rev-list", "--objects", ref).decode("utf-8", "replace").splitlines()}
+    history = past_files(clone, ref)
 
     write, remove, kept = {}, [], []
     added = updated = 0
@@ -174,7 +190,7 @@ def main():
         mine = lf(ours[path])
         if mine == data:
             continue
-        if blob_id(mine) in history:
+        if (path, blob_id(mine)) in history:
             write[path] = data
             updated += path.startswith("src/")
         else:
@@ -182,7 +198,7 @@ def main():
     for path, data in ours.items():
         if path in theirs or path in MAPS:
             continue
-        if path.startswith(("src/", "nonmatching/")) and blob_id(lf(data)) in history:
+        if path.startswith(("src/", "nonmatching/")) and (path, blob_id(lf(data))) in history:
             remove.append(path)          # OpenRAC renamed it, or it is matched now
         elif path.startswith(("src/", "nonmatching/")):
             kept.append(path)

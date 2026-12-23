@@ -19,14 +19,39 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public class Rac4PalCatalogImporter extends GhidraScript {
+    private static boolean isPort(java.io.File d) {
+        return new java.io.File(d, "config/us/levels.tsv").isFile() && new java.io.File(d, "tools/progress.py").isFile();
+    }
+
+    /** The port, by what is in it and not by its name: around this script, then on the Desktop. */
+    private java.io.File findPort() {
+        java.util.List<java.io.File> near = new java.util.ArrayList<>();
+        for (java.io.File d = sourceFile.getParentFile().getFile(false); d != null; d = d.getParentFile()) {
+            near.add(d);
+        }
+        String home = System.getProperty("user.home");
+        near.add(new java.io.File(home, "Desktop"));
+        near.add(new java.io.File(home, "OneDrive/Desktop"));
+        for (java.io.File d : near) {
+            if (isPort(d)) {
+                return d;
+            }
+            java.io.File[] inside = d.listFiles(java.io.File::isDirectory);
+            for (java.io.File e : inside == null ? new java.io.File[0] : inside) {
+                if (isPort(e)) {
+                    return e;
+                }
+            }
+        }
+        return null;
+    }
+
     @Override
     public void run() throws Exception {
         String repo = System.getenv("RAC4_REPO");
-        if (repo == null || repo.isEmpty()) {
-            repo = System.getProperty("user.home") + "/Desktop/ratchet-deadlock-port";
-        }
-        if (!new java.io.File(repo, "config").isDirectory()) {
-            repo = askDirectory("Choose the ratchet-deadlock-port folder", "Use").getPath();
+        if (repo == null || !isPort(new java.io.File(repo))) {
+            java.io.File found = findPort();
+            repo = (found != null ? found : askDirectory("Choose the port's folder", "Use")).getPath();
         }
         String mapTsv = repo + "/config/pal/map.tsv";
         String sndCat = new java.io.File(sourceFile.getParentFile().getFile(false),

@@ -31,7 +31,27 @@ def workbench():
     return {k: folder((saved.get(k) or "").replace("%REPO%", repo)) for k in ("repo", "sweep_dir")}
 
 
-REPO = workbench().get("repo") or os.path.join(os.path.expanduser("~"), "Desktop", "ratchet-deadlock-port")
+def port_folder():
+    """The port: the one set in the Workbench, else searched for by what is in it, whatever its folder is called."""
+    def is_port(d):
+        return all(os.path.isfile(os.path.join(d, *f)) for f in (("config", "us", "levels.tsv"), ("tools", "progress.py")))
+    saved = workbench().get("repo") or ""
+    home = os.path.expanduser("~")
+    near = [saved, os.path.dirname(saved), os.path.join(home, "Desktop"), os.path.join(home, "OneDrive", "Desktop"), home]
+    here = os.path.dirname(os.path.abspath(globals().get("__file__") or saved or home))
+    while os.path.dirname(here) != here:
+        near.append(here)
+        here = os.path.dirname(here)
+    for d in filter(os.path.isdir, near):
+        if is_port(d):
+            return d
+        for name in sorted(os.listdir(d)) if os.access(d, os.R_OK) else ():
+            if is_port(os.path.join(d, name)):
+                return os.path.join(d, name)
+    return saved or os.getcwd()
+
+
+REPO = port_folder()
 OUTPUT_DIR = os.path.join(os.path.dirname(os.path.abspath(REPO)), "rac4_overlay_audit")
 SWEEP_DIR = workbench().get("sweep_dir") or os.path.join(os.path.expanduser("~"), "rac4_iso", "func_inventory")
 

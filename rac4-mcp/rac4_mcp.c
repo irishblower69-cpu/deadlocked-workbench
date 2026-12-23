@@ -78,6 +78,14 @@ static void default_repo(void)
         }
         snprintf(repo, sizeof(repo), "%s\\ratchet-deadlock-port", exe);
         if (is_repo(repo)) return;
+        /* the port may have another name, with this folder or the Workbench inside it */
+        for (up = 0; up < 2; up++) {
+            char *s;
+            snprintf(repo, sizeof(repo), "%s", exe);
+            if (is_repo(repo)) return;
+            s = strrchr(exe, '\\');
+            if (s) *s = '\0';
+        }
     }
 #endif
     snprintf(repo, sizeof(repo), "%s/Desktop/ratchet-deadlock-port", home ? home : ".");
