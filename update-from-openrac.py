@@ -5,7 +5,9 @@
     python update-from-openrac.py --preview    # only say what would change
 
 Your own work is kept. A file is replaced only when your copy is exactly some earlier version from the OpenRAC history (line
-endings aside), so nothing you wrote can be lost. Files you edited or added stay as they are and are listed. Everything that is
+endings aside), so nothing you wrote can be lost. Files you edited or added stay as they are and are listed. The tools and headers
+work together, so one that both you and OpenRAC changed gets both sets of changes; if they touch the same lines, yours stays and
+the file is named, because the other new tools may need OpenRAC's. Everything that is
 replaced or removed is saved first in <port>\\build\\openrac-backups. If a step fails, the port folder is put back.
 """
 import argparse
@@ -15,6 +17,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -23,6 +26,7 @@ from places import home_of, port_folder
 URL = "https://git.openrac.dev/OpenRAC/rac4-decomp.git"
 TOPS = ("src", "nonmatching", "include", "config", "tools")
 SKIP = ("tools/ext/",)
+TOGETHER = ("tools/", "include/")      # files that only work with each other's current version
 MAPS = ("config/us/map.tsv", "config/pal/map.tsv")
 
 
@@ -103,6 +107,32 @@ def past_files(clone, ref):
     return found
 
 
+def combine(clone, path, mine, new, past):
+    """Your changed copy of a tool with OpenRAC's changes added, or None when the two do not combine by themselves. The start
+    of both is the earlier OpenRAC version nearest to yours."""
+    lines, bases = set(mine.splitlines()), []
+    for oid in past:
+        old = lf(git(clone, "cat-file", "blob", oid))
+        if old != new:
+            bases.append((len(lines ^ set(old.splitlines())), oid, old))
+    if not bases:
+        return None
+    with tempfile.TemporaryDirectory() as folder:
+        names = []
+        for name, data in (("mine", mine), ("base", min(bases)[2]), ("new", new)):
+            names.append(str(Path(folder) / name))
+            Path(names[-1]).write_bytes(data)
+        r = subprocess.run(["git", "merge-file", "-p", *names], capture_output=True)
+    if r.returncode:
+        return None
+    if path.endswith(".py"):
+        try:
+            compile(r.stdout, path, "exec")
+        except (SyntaxError, ValueError):
+            return None
+    return r.stdout
+
+
 def port_files(port):
     out = {}
     for top in TOPS:
@@ -178,7 +208,11 @@ def main():
     theirs, ours = upstream_files(clone, ref), port_files(port)
     history = past_files(clone, ref)
 
-    write, remove, kept = {}, [], []
+    write, remove, kept, combined, clash = {}, [], [], [], []
+    past = {}
+    for p, oid in history:
+        if p.startswith(TOGETHER) and oid.strip("0"):
+            past.setdefault(p, set()).add(oid)
     added = updated = 0
     for path, (oid, data) in theirs.items():
         if path in MAPS:
@@ -193,6 +227,15 @@ def main():
         if (path, blob_id(mine)) in history:
             write[path] = data
             updated += path.startswith("src/")
+        elif path.startswith(TOGETHER):
+            both = combine(clone, path, mine, data, past.get(path, ()))
+            if both is None:
+                clash.append(path)
+            elif both != mine:
+                write[path] = both
+                combined.append(path)
+            else:
+                kept.append(path)        # yours has all of OpenRAC's changes already
         else:
             kept.append(path)
     for path, data in ours.items():
@@ -220,6 +263,14 @@ def main():
     print("Your own files, kept:        %d" % len(kept))
     for k in kept:
         print("    " + k)
+    if combined:
+        print("Your tools and headers that got OpenRAC's changes added to yours:")
+        for k in combined:
+            print("    " + k)
+    if clash:
+        print("CHECK THESE: you and OpenRAC changed the same lines. Yours was kept, and the updated tools may not work with it:")
+        for k in clash:
+            print("    " + k)
     if twice:
         print("Your file and an OpenRAC file match the same function (counted once):")
         for files in sorted({tuple(sorted(f)) for f in twice.values()}):
