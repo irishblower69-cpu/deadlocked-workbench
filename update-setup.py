@@ -180,7 +180,7 @@ def make(commit, shared, repo, packages, since):
         (wb / ".git/ORIG_HEAD").unlink(missing_ok=True)
         git("config", "--unset", "core.logAllRefUpdates", cwd=wb)
         git("remote", "add", "origin", ORIGIN, cwd=wb)
-        shutil.copytree(home_of("rac4-mcp") / "rac4-mcp", stage / "rac4-mcp")
+        shutil.copytree(home_of("rac4-mcp", (shared, shared.parent)) / "rac4-mcp", stage / "rac4-mcp")
         env = dict(os.environ, RAC4_PACK_WORKBENCH=str(stage))
         if subprocess.run([sys.executable, str(HERE / "make-packages.py"), str(packs), *packages], env=env).returncode:
             sys.exit("the packages were not all written")
