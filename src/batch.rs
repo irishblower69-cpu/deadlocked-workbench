@@ -737,7 +737,7 @@ impl Batch {
         });
         self.poll(log);
         let finished = self.done + self.skipped;
-        ui.add(egui::ProgressBar::new(if self.found == 0 { 0.0 } else { finished as f32 / self.found as f32 }).text(self.status.as_str()));
+        ui.add(crate::bar::Bar::new(crate::bar::share(finished, self.found)).text(self.status.as_str()));
         ui.label(egui::RichText::new(format!("{} file(s) found · {} ok · {} failed · {} skipped", self.found, self.ok, self.fail, self.skipped)).weak());
         ui.separator();
         ui.horizontal_wrapped(|ui| {

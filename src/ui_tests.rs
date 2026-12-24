@@ -262,3 +262,52 @@ fn batch_tab_runs_a_real_folder() {
     assert!(!out.join("batch-checkpoint.json").exists(), "a finished run clears its checkpoint");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Every bar of the Progress tab: filled to exactly the count written on it, and the level bars
+/// belong to the disc chosen on the tab.
+#[test]
+fn progress_bars_fill_to_their_numbers() {
+    let Some(mut app) = app() else { return };
+    app.tab = Tab::Progress;
+    let number = |w: &str| w.replace(',', "").parse::<f64>().ok();
+    for (pal, version) in [(false, "us"), (true, "pal")] {
+        app.prog_pal = pal;
+        let ctx = egui::Context::default();
+        let size = vec2(1300.0, 4000.0); // tall enough for the whole tab
+        frame(&mut app, &ctx, size, vec![]);
+        let all = shapes(&frame(&mut app, &ctx, size, vec![]));
+        let mut seen = 0;
+        for s in all.windows(4) {
+            let [track, fill, edge, text] = s else { unreachable!() };
+            // a bar: its ground, its fill, its frame, its text
+            if !(track.0.is_empty() && fill.0.is_empty() && edge.0.is_empty() && track.1 == edge.1 && fill.1.min == track.1.min) {
+                continue;
+            }
+            let words: Vec<&str> = text.0.split_whitespace().collect();
+            let drawn = (fill.1.width() / track.1.width()) as f64;
+            let Some(i) = words.iter().position(|w| *w == "of") else { continue };
+            if let (Some(done), Some(of)) = (number(words[i - 1]), number(words[i + 1])) {
+                assert!((drawn - done / of).abs() < 0.001, "{version}: {:?} is filled {drawn:.4}", text.0);
+                if let Some(p) = words[0].strip_suffix('%') {
+                    assert!((p.parse::<f64>().unwrap() - 100.0 * drawn).abs() < 0.1, "{version}: {:?}", text.0);
+                }
+                seen += 1;
+            }
+        }
+        println!("{version}: {seen} bars measured");
+        assert!(seen > 40, "{version}: only {seen} bars found");
+        let sum = app.levels_both[usize::from(pal)].iter().fold((0, 0), |a, l| (a.0 + l.matched, a.1 + l.total));
+        let want = format!("{} of {} matched, {} left", sum.0, sum.1, sum.1 - sum.0);
+        assert!(all.iter().any(|(t, _, _)| *t == want), "{version}: no bar says {want}");
+    }
+    assert_ne!(app.levels_both[0].iter().map(|l| l.total).sum::<usize>(), app.levels_both[1].iter().map(|l| l.total).sum::<usize>());
+}
+
+#[test]
+fn an_old_check_shows_no_old_counts() {
+    let note = "checked 2026-12-23 07:29\nUS: 13,810 of 18,813 functions\nerror: no disc";
+    assert_eq!(current_note(note, false), note);
+    let old = current_note(note, true);
+    assert!(old.contains("2026-12-23 07:29") && old.contains("error: no disc") && !old.contains("13,810"), "{old}");
+    assert_eq!(current_note("", true), "");
+}

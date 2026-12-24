@@ -5,6 +5,7 @@
 //! planning and claims, the OpenRAC-side checks, and a live log of every command.
 
 mod audit;
+mod bar;
 mod batch;
 mod jobs;
 mod repo;
@@ -23,6 +24,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use bar::{cell, share, Bar};
 use jobs::{Level, Log, Running};
 use repo::{FnRow, Report, Wave};
 use settings::Settings;
@@ -271,6 +273,7 @@ struct GhidraFn {
 /// One Ratchet: Deadlocked level and its decomp coverage: how many functions the
 /// level carries (a shared function counts toward every level it lists) and how
 /// many of those already have a `.c` in `src/overlays`.
+#[derive(Clone)]
 struct LevelRow {
     id: String,     // L00
     name: String,   // directory, e.g. campaign/1_dreadzone_station
@@ -303,6 +306,8 @@ struct App {
     prog_pal: bool,
     // Progress tab: distinct PAL-tree C matches / catalog total
     pal_cov: (usize, u64),
+    /// the levels on the US and the PAL disc: the Progress tab has its own version switch
+    levels_both: [Vec<LevelRow>; 2],
     levels: Vec<LevelRow>,
     // Levels tab: per-level discovered-function drill-down (clean Ghidra sweep)
     lv_sel: Option<String>,
@@ -440,6 +445,7 @@ impl App {
             pal: None,
             prog_pal: true,
             pal_cov: (0, 0),
+            levels_both: Default::default(),
             levels: Vec::new(),
             lv_sel: None,
             lv_cache: std::collections::HashMap::new(),
@@ -699,12 +705,17 @@ impl App {
         self.report = repo::parse_report(&root.join("progress").join("report.json"));
         self.pal = repo::parse_report(&root.join("progress").join("pal").join("report.json"));
         self.lv_cache.clear();
-        self.levels = compute_levels(&root, &self.s.sweep_dir, &self.s.version);
+        self.levels_both = ["us", "pal"].map(|v| compute_levels(&root, &self.s.sweep_dir, v));
+        self.levels = self.levels_both[usize::from(self.s.version == "pal")].clone();
         self.waves = repo::waves(&root);
         self.claim_list = claims_of(&root);
         let total = self.pal.as_ref().map(|r| r.overall.total_functions).unwrap_or(0);
         self.pal_cov = Self::pal_tree_coverage(&root, total);
-        self.prog_note = std::fs::read_to_string(self.ghidra_workdir().join("progress_check.txt")).unwrap_or_default();
+        let note = self.ghidra_workdir().join("progress_check.txt");
+        let written = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        let reports = [root.join("progress").join("report.json"), root.join("progress").join("pal").join("report.json")];
+        let old = reports.iter().any(|r| written(r) > written(&note));
+        self.prog_note = current_note(&std::fs::read_to_string(&note).unwrap_or_default(), old);
         if self.wave_name.is_empty() {
             self.wave_name = self.waves.first().map(|w| w.name.clone()).unwrap_or_default();
         }
@@ -1161,7 +1172,7 @@ impl App {
             ui.label(RichText::new(format!("found {:.1}%", 100.0 * (good + size) as f64 / ours.max(1) as f64)).strong());
             let w = fit(ui, 0.0);
             ui.add(
-                egui::ProgressBar::new(((good + size) as f64 / ours.max(1) as f64) as f32)
+                Bar::new(share(good + size, ours))
                     .desired_width(w)
                     .text(format!("{} of our {} functions, over {} programs", good + size, ours, self.found.len()))
                     .fill(bar_fill(true, dark)),
@@ -1182,7 +1193,7 @@ impl App {
                     ui.label(RichText::new(format!("{}/{}", p.confirmed + p.size, p.ours)).monospace().small());
                     ui.add_space((left + 250.0 - ui.cursor().left()).max(0.0));
                     let w = fit(ui, 190.0);
-                    ui.add(egui::ProgressBar::new(((p.confirmed + p.size) as f64 / p.ours.max(1) as f64) as f32).desired_width(w));
+                    ui.add(Bar::new(share(p.confirmed + p.size, p.ours)).desired_width(w));
                     ui.label(RichText::new(format!("{:>3} new {:>4} rejected", p.new, p.rejected)).monospace().small().weak());
                 });
             }
@@ -2740,7 +2751,8 @@ impl App {
             for line in t.lines() {
                 let f: Vec<&str> = line.split('\t').collect();
                 if f.len() >= 4 && f[2] == "match" && f[1].starts_with("src/pal/") {
-                    names.insert(f[0].strip_suffix("__pal").unwrap_or(f[0]).to_string());
+                    // the function on the disc, not the C name: two C files can hold the same one
+                    names.extend(f[3].split(',').map(str::to_string));
                 }
             }
         }
@@ -2817,9 +2829,9 @@ impl App {
         // what is left of the row for a bar, keeping `after` for the text behind it
         let fit = move |ui: &egui::Ui, after: f32| (edge - ui.cursor().left() - after).max(250.0); // room for its text; the tab scrolls
         let shown = if self.prog_pal {
-            self.pal.clone().or_else(|| self.report.clone())
+            self.pal.clone()
         } else {
-            self.report.clone().or_else(|| self.pal.clone())
+            self.report.clone()
         };
         let Some(r) = shown else {
             let path = if self.prog_pal { "progress/pal/report.json" } else { "progress/report.json" };
@@ -2831,21 +2843,22 @@ impl App {
         };
         readable_bars(ui);
         let dark = ui.visuals().dark_mode;
+        const HEAD: f32 = 210.0;
         ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("functions {:.1}% (includes level functions)", 100.0 * r.overall.matched_functions as f64 / r.overall.total_functions.max(1) as f64)).strong());
-            let w = fit(ui, 0.0);
+            cell(ui, HEAD, RichText::new(format!("functions {:.2}% (with levels)", 100.0 * share(r.overall.matched_functions, r.overall.total_functions))).strong());
+            let w = fit(ui, 240.0);
             ui.add(
-                egui::ProgressBar::new((r.overall.matched_functions as f64 / r.overall.total_functions.max(1) as f64) as f32)
+                Bar::new(share(r.overall.matched_functions, r.overall.total_functions))
                     .desired_width(w)
                     .text(format!("{} of {}", r.overall.matched_functions, r.overall.total_functions))
                     .fill(bar_fill(true, dark)),
             );
         });
         ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("code {:.2}%", r.overall.code_percent)).strong());
+            cell(ui, HEAD, RichText::new(format!("code {:.2}%", r.overall.code_percent)).strong());
             let w = fit(ui, 240.0);
             ui.add(
-                egui::ProgressBar::new((r.overall.code_percent / 100.0) as f32)
+                Bar::new(r.overall.code_percent / 100.0)
                     .desired_width(w)
                     .text(format!("{} of {}", repo::fmt_bytes(r.overall.matched_code), repo::fmt_bytes(r.overall.total_code)))
                     .fill(bar_fill(false, dark)),
@@ -2859,16 +2872,15 @@ impl App {
         ui.separator();
         if self.pal_cov.1 > 0 {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(format!(
-                    "PAL C {:.1}%", 100.0 * self.pal_cov.0 as f64 / self.pal_cov.1 as f64)).strong());
-                let w = fit(ui, 0.0);
+                cell(ui, HEAD, RichText::new(format!("PAL-only C {:.2}%", 100.0 * share(self.pal_cov.0, self.pal_cov.1))).strong());
+                let w = fit(ui, 240.0);
                 ui.add(
-                    egui::ProgressBar::new((self.pal_cov.0 as f64 / self.pal_cov.1 as f64) as f32)
+                    Bar::new(share(self.pal_cov.0, self.pal_cov.1))
                         .desired_width(w)
-                    .text(format!("{} PAL C of {}", self.pal_cov.0, self.pal_cov.1)),
+                    .text(format!("{} of {}", self.pal_cov.0, self.pal_cov.1)),
                 );
             });
-            ui.label(RichText::new("Distinct functions with matched C in src/pal/ (the port), vs the catalog total.").weak());
+            ui.label(RichText::new("Functions with matched C of their own in src/pal/. PAL functions matched by the C they share with US are not counted here; the bars above count both.").weak());
             ui.separator();
         }
         // what Ghidra found on each disc; found is not matched, so it has its own bars
@@ -2877,14 +2889,14 @@ impl App {
             let sum = |f: fn(&FoundProgram) -> usize| programs.iter().map(f).sum::<usize>();
             let (ours, good) = (sum(|p| p.ours), sum(|p| p.confirmed + p.size));
             ui.horizontal(|ui| {
-                ui.label(RichText::new(version.to_uppercase()).monospace().small());
+                cell(ui, 30.0, RichText::new(version.to_uppercase()).monospace().small());
                 if programs.is_empty() {
                     ui.label(RichText::new("not analyzed yet: \"Analyze all\" on the left starts it").small().weak());
                     return;
                 }
                 let w = fit(ui, 330.0);
                 ui.add(
-                    egui::ProgressBar::new((good as f64 / ours.max(1) as f64) as f32)
+                    Bar::new(share(good, ours))
                         .desired_width(w)
                         .text(format!("{} of {} in {} programs ({:.1}%)", good, ours, programs.len(), 100.0 * good as f64 / ours.max(1) as f64)),
                 );
@@ -2897,10 +2909,10 @@ impl App {
         }
         for (version, [ok, bad, total]) in &self.ghidra_c {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(version.to_uppercase()).monospace().small());
+                cell(ui, 30.0, RichText::new(version.to_uppercase()).monospace().small());
                 let w = fit(ui, 330.0);
-                let part = *ok as f64 / (*total).max(1) as f64;
-                ui.add(egui::ProgressBar::new(part as f32).desired_width(w).text(format!("{ok} of {total} functions ({:.1}%)", 100.0 * part)));
+                let part = share(*ok, *total);
+                ui.add(Bar::new(part).desired_width(w).text(format!("{ok} of {total} functions ({:.1}%)", 100.0 * part)));
                 ui.label(RichText::new(format!("{bad} break off, {} without", total.saturating_sub(ok + bad))).small().weak())
                     .on_hover_text("breaks off: the function's code is encrypted on the disc, or it jumps out of the program");
             });
@@ -2932,7 +2944,7 @@ impl App {
                         ],
                     );
                     let w = fit(ui, 60.0);
-                    ui.add(egui::ProgressBar::new((c.code_percent / 100.0) as f32).desired_width(w));
+                    ui.add(Bar::new(c.code_percent / 100.0).desired_width(w));
                     ui.label(RichText::new(format!("{:>5.2}", c.fuzzy)).monospace().small().weak());
                 });
             }
@@ -2955,12 +2967,12 @@ impl App {
                         // the two discs side by side: US, then PAL
                         let w = ((fit(ui, 0.0) - ui.spacing().item_spacing.x) / 2.0).max(40.0);
                         ui.add(
-                            egui::ProgressBar::new((c.code_percent / 100.0) as f32)
+                            Bar::new(c.code_percent / 100.0)
                                 .desired_width(w)
                                 .text(RichText::new(format!("US {:.2}%", c.code_percent)).small()),
                         );
                         ui.add(
-                            egui::ProgressBar::new((q.code_percent / 100.0) as f32)
+                            Bar::new(q.code_percent / 100.0)
                                 .desired_width(w)
                                 .text(RichText::new(format!("PAL {:.2}%", q.code_percent)).small())
                                 .fill(bar_fill(true, dark)),
@@ -2974,15 +2986,14 @@ impl App {
             ui.separator();
             ui.label(RichText::new("Matched functions: US vs PAL").strong());
             ui.horizontal(|ui| {
-                ui.label(RichText::new("us").monospace().small());
+                cell(ui, 30.0, RichText::new("us").monospace().small());
                 let w = fit(ui, 0.0);
                 ui.add(
-                    egui::ProgressBar::new(
-                        (u.overall.matched_functions as f64 / u.overall.total_functions.max(1) as f64) as f32,
-                    )
+                    Bar::new(share(u.overall.matched_functions, u.overall.total_functions))
                     .desired_width(w)
                     .text(format!(
-                        "{} of {} matched · {} left",
+                        "{:.2}% · {} of {} matched · {} left",
+                        100.0 * share(u.overall.matched_functions, u.overall.total_functions),
                         u.overall.matched_functions,
                         u.overall.total_functions,
                         u.overall.total_functions.saturating_sub(u.overall.matched_functions)
@@ -2990,15 +3001,14 @@ impl App {
                 );
             });
             ui.horizontal(|ui| {
-                ui.label(RichText::new("pal").monospace().small());
+                cell(ui, 30.0, RichText::new("pal").monospace().small());
                 let w = fit(ui, 0.0);
                 ui.add(
-                    egui::ProgressBar::new(
-                        (p.overall.matched_functions as f64 / p.overall.total_functions.max(1) as f64) as f32,
-                    )
+                    Bar::new(share(p.overall.matched_functions, p.overall.total_functions))
                     .desired_width(w)
                     .text(format!(
-                        "{} of {} matched · {} left",
+                        "{:.2}% · {} of {} matched · {} left",
+                        100.0 * share(p.overall.matched_functions, p.overall.total_functions),
                         p.overall.matched_functions,
                         p.overall.total_functions,
                         p.overall.total_functions.saturating_sub(p.overall.matched_functions)
@@ -3006,7 +3016,8 @@ impl App {
                 );
             });
         }
-        if self.levels.is_empty() {
+        let levels = &self.levels_both[usize::from(self.prog_pal)];
+        if levels.is_empty() {
             ui.separator();
             ui.label(
                 RichText::new(
@@ -3017,32 +3028,30 @@ impl App {
             );
         } else {
             ui.separator();
-            let tm: usize = self.levels.iter().map(|l| l.matched).sum();
-            let tt: usize = self.levels.iter().map(|l| l.total).sum();
+            let tm: usize = levels.iter().map(|l| l.matched).sum();
+            let tt: usize = levels.iter().map(|l| l.total).sum();
             ui.label(
                 RichText::new(format!(
-                    "Levels — {:.1}% matched (a shared function counts in every level that has it)",
-                    100.0 * tm as f64 / tt.max(1) as f64
+                    "Levels on the {} disc — {:.2}% matched (a shared function counts in every level that has it)",
+                    if self.prog_pal { "PAL" } else { "US" },
+                    100.0 * share(tm, tt)
                 ))
                 .strong(),
             );
-            let w = fit(ui, 0.0);
-            ui.add(
-                egui::ProgressBar::new((tm as f64 / tt.max(1) as f64) as f32)
-                    .desired_width(w)
-                    .text(format!("{} of {} matched, {} left", tm, tt, tt - tm)),
-            );
+            ui.horizontal(|ui| {
+                cell(ui, 250.0, RichText::new("all levels").monospace().small());
+                let w = fit(ui, 0.0);
+                ui.add(Bar::new(share(tm, tt)).desired_width(w).text(format!("{} of {} matched, {} left", tm, tt, tt - tm)));
+            });
             ui.scope(|ui| {
-                for l in &self.levels {
+                for l in levels {
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!("{:4} {:34}", l.id, l.name)).monospace().small(),
-                        );
+                        cell(ui, 250.0, RichText::new(format!("{:4} {}", l.id, l.name)).monospace().small());
                         let w = fit(ui, 0.0);
                         ui.add(
-                            egui::ProgressBar::new((l.matched as f64 / l.total.max(1) as f64) as f32)
+                            Bar::new(share(l.matched, l.total))
                                 .desired_width(w)
-                    .text(format!("{} matched · {} left", l.matched, l.total.saturating_sub(l.matched))),
+                    .text(format!("{:.2}% · {} of {} matched · {} left", 100.0 * share(l.matched, l.total), l.matched, l.total, l.total.saturating_sub(l.matched))),
                         );
                     });
                 }
@@ -3085,9 +3094,9 @@ impl App {
             }
         });
         // on a row of its own, as wide as the tab and no wider
-        let part = mat as f32 / tot.max(1) as f32;
+        let part = share(mat, tot);
         ui.add(
-            egui::ProgressBar::new(part)
+            Bar::new(part)
                 .desired_width(ui.available_width())
                 .text(format!("{:.1}%", 100.0 * part))
                 .fill(bar_fill(true, dark)),
@@ -3120,7 +3129,7 @@ impl App {
                         .small(),
                     );
                     ui.add(
-                        egui::ProgressBar::new(if l.total > 0 { l.matched as f32 / l.total as f32 } else { 0.0 })
+                        Bar::new(share(l.matched, l.total))
                             .desired_width(BAR)
                             .fill(if open == 0 { Level::Verdict.color(dark) } else { Level::Warn.color(dark) }),
                     );
@@ -3431,14 +3440,9 @@ impl App {
             };
             match rep {
                 Some(rep) => {
-                    let frac = if rep.overall.total_functions > 0 {
-                        rep.overall.matched_functions as f32 / rep.overall.total_functions as f32
-                    } else {
-                        0.0
-                    };
                     let w = ui.available_width().clamp(96.0, 1600.0); // a bar takes an endless width as it is, and egui then stops
                     ui.add(
-                        egui::ProgressBar::new(frac)
+                        Bar::new(share(rep.overall.matched_functions, rep.overall.total_functions))
                             .desired_width(w)
                             .text(format!(
                                 "{} / {} functions matched · {:.2}% code  [{}]",
@@ -4584,6 +4588,21 @@ impl App {
 
 fn list(a: &[&str]) -> Vec<String> {
     a.iter().map(|s| s.to_string()).collect()
+}
+
+/// What the last progress check said. Once a report is newer, its counts are out of date and would
+/// contradict the bars: only its date and its errors are kept.
+fn current_note(note: &str, old: bool) -> String {
+    if !old || note.is_empty() {
+        return note.to_string();
+    }
+    let date = note.lines().find_map(|l| l.strip_prefix("checked ")).unwrap_or("earlier");
+    let mut out = format!("last progress check: {date}. The project changed since then; the bars show the current numbers.");
+    note.lines().filter(|l| l.starts_with("error:")).for_each(|l| {
+        out.push('\n');
+        out.push_str(l);
+    });
+    out
 }
 
 /// Map every Ratchet: Deadlocked level to its decomp coverage. Reads
