@@ -7,7 +7,8 @@
 Your own work is kept. A file is replaced only when your copy is exactly some earlier version from the OpenRAC history (line
 endings aside), so nothing you wrote can be lost. Files you edited or added stay as they are and are listed. The tools and headers
 work together, so one that both you and OpenRAC changed gets both sets of changes; if they touch the same lines, yours stays and
-the file is named, because the other new tools may need OpenRAC's. Everything that is
+the file is named, because the other new tools may need OpenRAC's. A file listed in removed-on-purpose.txt (beside this
+script) that the port folder does not have is not added again. Everything that is
 replaced or removed is saved first in <port>\\build\\openrac-backups. If a step fails, the port folder is put back.
 """
 import argparse
@@ -28,6 +29,7 @@ TOPS = ("src", "nonmatching", "include", "config", "tools")
 SKIP = ("tools/ext/",)
 TOGETHER = ("tools/", "include/")      # files that only work with each other's current version
 MAPS = ("config/us/map.tsv", "config/pal/map.tsv")
+REMOVED = Path(__file__).resolve().parent / "removed-on-purpose.txt"
 
 
 def settings_repo():
@@ -44,6 +46,12 @@ def git(clone, *args, data=None):
     if r.returncode:
         sys.exit("git %s failed: %s" % (args[0], r.stderr.decode("utf-8", "replace").strip()))
     return r.stdout
+
+
+def removed_on_purpose():
+    """The paths of REMOVED: files the port folder dropped although OpenRAC still has them."""
+    lines = REMOVED.read_text("utf-8-sig").splitlines() if REMOVED.is_file() else []
+    return {l.strip().replace("\\", "/") for l in lines if l.strip() and not l.strip().startswith("#")}
 
 
 def lf(b):
@@ -209,6 +217,7 @@ def main():
     history = past_files(clone, ref)
 
     write, remove, kept, combined, clash = {}, [], [], [], []
+    dropped, skipped = removed_on_purpose(), []
     past = {}
     for p, oid in history:
         if p.startswith(TOGETHER) and oid.strip("0"):
@@ -218,6 +227,9 @@ def main():
         if path in MAPS:
             continue
         if path not in ours:
+            if path in dropped:
+                skipped.append(path)
+                continue
             write[path] = data
             added += path.startswith("src/")
             continue
@@ -263,6 +275,10 @@ def main():
     print("Your own files, kept:        %d" % len(kept))
     for k in kept:
         print("    " + k)
+    if skipped:
+        print("Removed on purpose, not added again (%s):" % REMOVED.name)
+        for k in skipped:
+            print("    " + k)
     if combined:
         print("Your tools and headers that got OpenRAC's changes added to yours:")
         for k in combined:

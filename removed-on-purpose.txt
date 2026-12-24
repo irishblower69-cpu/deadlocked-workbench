@@ -1,0 +1,14 @@
+# Files OpenRAC still has that were removed from the port folder on purpose. update-from-openrac.py does not
+# add them again. One path per line, from the port folder. Take a line out to get that file back.
+# 2026-12-23: tail fragments of functions that other files match whole; L14_003C7568.c is the same code as L11_003C5068.c.
+src/game/0051AE08.c
+src/overlays/l00_multiplayer_menu/L00_00528554.c
+src/overlays/shared/L00_0058E0A4.c
+src/overlays/shared/L00_006ACA78.c
+src/overlays/shared/L00_006EE734.c
+src/overlays/shared/L00_006FF274.c
+src/overlays/shared/L11_003C5088.c
+src/overlays/shared/L11_004928A0.c
+src/overlays/shared/L14_003C7568.c
+src/overlays/shared/L41_003E06F8.c
+src/overlays/shared/L41_00440F00.c
