@@ -16,7 +16,7 @@ mod ui_tests;
 
 use eframe::egui;
 use egui::{Color32, RichText};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write as _;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -306,6 +306,10 @@ struct App {
     prog_pal: bool,
     // Progress tab: distinct PAL-tree C matches / catalog total
     pal_cov: (usize, u64),
+    /// (plain C, matched) functions, US then PAL; None until the first count ends
+    c_coded: Option<[(u64, u64); 2]>,
+    c_coded_job: Option<std::sync::mpsc::Receiver<[(u64, u64); 2]>>,
+    c_coded_seen: Arc<Mutex<HashMap<PathBuf, (std::time::SystemTime, bool)>>>,
     /// the levels on the US and the PAL disc: the Progress tab has its own version switch
     levels_both: [Vec<LevelRow>; 2],
     levels: Vec<LevelRow>,
@@ -445,6 +449,9 @@ impl App {
             pal: None,
             prog_pal: true,
             pal_cov: (0, 0),
+            c_coded: None,
+            c_coded_job: None,
+            c_coded_seen: Default::default(),
             levels_both: Default::default(),
             levels: Vec::new(),
             lv_sel: None,
@@ -711,6 +718,7 @@ impl App {
         self.claim_list = claims_of(&root);
         let total = self.pal.as_ref().map(|r| r.overall.total_functions).unwrap_or(0);
         self.pal_cov = Self::pal_tree_coverage(&root, total);
+        self.count_c_coded(root.clone());
         let note = self.ghidra_workdir().join("progress_check.txt");
         let written = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
         let reports = [root.join("progress").join("report.json"), root.join("progress").join("pal").join("report.json")];
@@ -721,7 +729,27 @@ impl App {
         }
     }
 
+    /// Count the plain C aside: the first count reads every matched file.
+    fn count_c_coded(&mut self, root: PathBuf) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let seen = self.c_coded_seen.clone();
+        std::thread::spawn(move || {
+            let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = tx.send(["us", "pal"].map(|v| repo::c_coded(&root, v, &mut seen)));
+        });
+        self.c_coded_job = Some(rx);
+    }
+
     fn poll(&mut self, ctx: &egui::Context) {
+        match self.c_coded_job.as_ref().map(|j| j.try_recv()) {
+            Some(Ok(n)) => {
+                self.c_coded = Some(n);
+                self.c_coded_job = None;
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => self.c_coded_job = None,
+            Some(Err(_)) => ctx.request_repaint_after(Duration::from_millis(200)),
+            None => {}
+        }
         // a batch works in its own threads: take what it finished, keep watching while it runs
         self.batch.poll(&self.log);
         if self.batch.running {
@@ -2853,6 +2881,36 @@ impl App {
                     .text(format!("{} of {}", r.overall.matched_functions, r.overall.total_functions))
                     .fill(bar_fill(true, dark)),
             );
+        });
+        // the matches that are real C, with what that means right under the bar
+        let total = r.overall.total_functions;
+        match self.c_coded.map(|n| n[usize::from(self.prog_pal)]) {
+            Some((plain, matched)) => {
+                ui.horizontal(|ui| {
+                    cell(ui, HEAD, RichText::new(format!("C coded {:.2}%", 100.0 * share(plain, total))).strong());
+                    let w = fit(ui, 240.0);
+                    ui.add(Bar::new(share(plain, total)).desired_width(w).text(format!("{plain} of {total}")).fill(bar_fill(true, dark)));
+                    ui.label(RichText::new(format!("{} matched with assembly", matched.saturating_sub(plain))).weak());
+                });
+            }
+            None => {
+                ui.label(RichText::new("C coded: counting...").weak());
+            }
+        }
+        ui.label(RichText::new("C coded = written in plain C, and it builds to exactly the game's bytes.").weak());
+        ui.collapsing("What each number means", |ui| {
+            for (name, meaning) in [
+                ("functions", "matched functions: they build to the game's exact bytes, in C or in assembly"),
+                ("C coded", "the matched functions whose own file has no assembly; shared headers may still have some"),
+                ("code", "the same matches counted by size; lower when the functions left are the big ones"),
+                ("fuzzy", "like code, with part credit for C that is close but not exact"),
+                ("C from Ghidra", "automatic drafts nobody has proven; they count in none of the above"),
+            ] {
+                ui.horizontal(|ui| {
+                    cell(ui, 110.0, RichText::new(name).strong());
+                    ui.label(meaning);
+                });
+            }
         });
         ui.horizontal(|ui| {
             cell(ui, HEAD, RichText::new(format!("code {:.2}%", r.overall.code_percent)).strong());

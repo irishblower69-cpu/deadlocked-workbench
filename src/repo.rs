@@ -578,6 +578,76 @@ pub fn parse_report(path: &Path) -> Option<Report> {
     Some(Report { overall, categories })
 }
 
+/// Whether a C file is plain C: no assembly in the file itself. `name(...) __asm__("label")` only
+/// names a function, so it does not count as assembly.
+pub fn is_plain_c(text: &str) -> bool {
+    let mut code = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("/*").into_iter().chain(rest.find("//")).min() {
+        code.push_str(&rest[..i]);
+        code.push(' ');
+        let block = rest[i..].starts_with("/*");
+        rest = &rest[i + 2..];
+        rest = match (block, rest.find(if block { "*/" } else { "\n" })) {
+            (true, Some(e)) => &rest[e + 2..],
+            (false, Some(e)) => &rest[e..],
+            (_, None) => "",
+        };
+    }
+    code.push_str(rest);
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    for asm in ["__asm__", "asm", "ASM_FUNC", "INCLUDE_ASM"] {
+        for (i, _) in code.match_indices(asm) {
+            let (before, after) = (&code[..i], &code[i + asm.len()..]);
+            if before.ends_with(word) || after.starts_with(word) {
+                continue; // part of a longer word
+            }
+            let line = before.rsplit('\n').next().unwrap_or("").trim_start();
+            if line.starts_with("#include") {
+                continue;
+            }
+            let label = before.trim_end().ends_with(')')
+                && after
+                    .trim_start()
+                    .strip_prefix('(')
+                    .and_then(|a| a.trim_start().strip_prefix('"'))
+                    .and_then(|a| a.split_once('"'))
+                    .is_some_and(|(name, end)| {
+                        !name.is_empty() && name.chars().all(|c| word(c) || c == '.') && end.trim_start().starts_with(')')
+                    });
+            if !label {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// (functions matched in plain C, functions matched) on one disc, from its match map. `seen` keeps
+/// each file's answer until the file changes, so only the first count reads the whole tree.
+pub fn c_coded(root: &Path, version: &str, seen: &mut HashMap<PathBuf, (std::time::SystemTime, bool)>) -> (u64, u64) {
+    let mut c = catalogue(root, version);
+    apply_map(root, version, &mut c);
+    let (mut plain, mut matched) = (0, 0);
+    for row in c.fns.iter().filter(|r| r.status == "match") {
+        matched += 1;
+        let path = root.join(&row.src);
+        // a file that is gone or unreadable is not proven to be C
+        let Ok(at) = std::fs::metadata(&path).and_then(|m| m.modified()) else { continue };
+        let is_c = match seen.get(&path) {
+            Some((then, is_c)) if *then == at => *is_c,
+            _ => {
+                let Ok(bytes) = std::fs::read(&path) else { continue };
+                let is_c = is_plain_c(&String::from_utf8_lossy(&bytes));
+                seen.insert(path, (at, is_c));
+                is_c
+            }
+        };
+        plain += u64::from(is_c);
+    }
+    (plain, matched)
+}
+
 pub fn file_sha1(path: &Path) -> Option<String> {
     let bytes = std::fs::read(path).ok()?;
     Some(sha1_hex(&bytes))
@@ -647,6 +717,32 @@ mod tests {
         let c = "extern void func_00100000(s32);\nvoid func_00100008(s32 a) {\n    func_00100010(a);\n}\n\
                  s32 func_L01_00200000__pal(void)\n{\nvoid *func_FB_00300000(\n    s32 a) {\nint func_00400000(int);\nint func_00500000(\n    int);\nint x() {\n";
         assert_eq!(definitions(c), ["func_00100008", "func_L01_00200000__pal", "func_FB_00300000"]);
+    }
+
+    #[test]
+    fn plain_c_has_no_assembly() {
+        assert!(is_plain_c("/* asm(\"nop\") */\nint x() { return plasm(1); } // __asm__\n"));
+        assert!(is_plain_c("extern void *__nw(u32, void *) __asm__(\"func_0015DB80\");\nint x() { return 1; }\n"));
+        assert!(is_plain_c("#include \"asm.h\"\nint x() { return 1; }\n"));
+        assert!(!is_plain_c("int x() { __asm__(\"vwaitq\"); }\n"));
+        assert!(!is_plain_c("ASM_FUNC(func_00100000, \"jr $31\\n\")\n"));
+        assert!(!is_plain_c("int x() { register int a asm(\"$4\"); }\n"));
+        assert!(!is_plain_c("int x() { if (y) __asm__(\"nop; nop\"); }\n"));
+    }
+
+    /// RAC4_REPO=<checkout> cargo test --release c_coded -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn c_coded_counts_what_the_report_counts() {
+        let root = PathBuf::from(std::env::var("RAC4_REPO").unwrap());
+        let mut seen = HashMap::new();
+        for (version, report) in [("us", "progress/report.json"), ("pal", "progress/pal/report.json")] {
+            let at = std::time::Instant::now();
+            let (plain, matched) = c_coded(&root, version, &mut seen);
+            println!("{version}: {plain} plain C of {matched} matched, {:?}", at.elapsed());
+            assert_eq!(matched, parse_report(&root.join(report)).unwrap().overall.matched_functions);
+            assert_eq!(c_coded(&root, version, &mut seen), (plain, matched));
+        }
     }
 
     /// The Functions tab must count what progress.py counts. Needs the port checkout, so it is
