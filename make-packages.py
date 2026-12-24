@@ -39,7 +39,9 @@ PACKAGES = {
     2: ("2-port", PORT_IN, [PORT, RECOMP], 1, [*(f"{PORT}/{x}" for x in ("NUL", "asm", "build", "baserom", "rac3-decomp/.git")), f"{RECOMP}/out", f"{RECOMP}/.git"]),
     3: ("3-port-asm", PORT_IN, [f"{PORT}/asm"], 1, []),
     # build/tmp is the compilers' scratch space; tools/cc.sh makes it again. build/ps2recomp is 10 GB that PS2Recomp makes again
-    4: ("4-port-build", PORT_IN, [f"{PORT}/build"], 1, [f"{PORT}/build/tmp", f"{PORT}/build/ps2recomp", f"{PORT}/build/backup-*", f"{PORT}/build/openrac-backups"]),
+    # build/isolated/build and build/rac4-workbench are whole copies of build and of package 1 that ended up inside build
+    4: ("4-port-build", PORT_IN, [f"{PORT}/build"], 1, [f"{PORT}/build/tmp", f"{PORT}/build/ps2recomp", f"{PORT}/build/backup-*", f"{PORT}/build/openrac-backups",
+        f"{PORT}/build/isolated/build", f"{PORT}/build/rac4-workbench"]),
     5: ("5-port-game", PORT_IN, [f"{PORT}/baserom"], 0, []),
     6: ("6-openrac-clone", CLONE_IN, ["rac4-decomp-openrac"], 1, []),
     7: ("7-ghidra", GHIDRA_IN, [GHIDRA], 1, [f"{GHIDRA}/*.lnk", f"{GHIDRA}/NXDecomp"]),
