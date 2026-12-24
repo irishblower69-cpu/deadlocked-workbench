@@ -115,10 +115,12 @@ def run(args) -> int:
 
 
 def summary(repo: Path, tables: Path, version: str) -> str:
-    states = Counter()
+    states, listed = Counter(), wanted(repo, version)
     for table in (tables / version / "c").glob("*.tsv"):
-        states.update(row[3] for row in check_found.table(table))
-    total = sum(map(len, wanted(repo, version).values()))
+        # only functions the catalogue still has: a start that was a wrong split counts no more
+        ours = set(listed.get(table.stem[:2] if table.stem[:2].isdigit() else table.stem, ()))
+        states.update(row[3] for row in check_found.table(table) if row[0] in ours)
+    total = sum(map(len, listed.values()))
     if (tables / version / "c").is_dir():       # for the Workbench's bar
         (tables / version / "c" / "summary.txt").write_text(f"{states['ok']} {states['bad']} {total}\n")
     return (f"C from Ghidra: {states['ok']} of {total} functions, {states['bad']} break off "

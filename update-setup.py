@@ -31,7 +31,9 @@ from places import home_of, port_folder
 HERE = Path(__file__).resolve().parent
 BASE = HERE.parent
 EXE = "bin/Deadlocked Workbench.exe"
-CODE = ["src", "Cargo.toml", "Cargo.lock", ".cargo", "build.rs"]
+# the files the exe carries inside it (include_str! in src/) are its code too
+CARRIED = sorted({m for f in (HERE / "src").glob("*.rs") for m in re.findall(r'include_(?:str|bytes)!\("\.\./([^"]+)"\)', f.read_text(encoding="utf-8"))})
+CODE = ["src", "Cargo.toml", "Cargo.lock", ".cargo", "build.rs", *CARRIED]
 SETUP = ("setup.ps1", "SETUP.cmd", "README.txt")
 SUMS = "packages/SHA256SUMS.txt"
 ORIGIN = "https://github.com/irishblower69-cpu/deadlocked-workbench.git"
