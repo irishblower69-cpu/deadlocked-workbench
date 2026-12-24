@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bring every function of OpenRAC/rac4-decomp into the port folder the Rac4 Workbench shows, and update its progress bars.
+"""Bring every function of OpenRAC/rac4-decomp into the port folder the Deadlocked Workbench shows, and update its progress bars.
 
     python update-from-openrac.py              # download, merge, rewrite the progress reports
     python update-from-openrac.py --preview    # only say what would change

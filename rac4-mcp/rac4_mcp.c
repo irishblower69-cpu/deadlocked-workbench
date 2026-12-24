@@ -2,7 +2,7 @@
  * rac4_mcp.c - minimal MCP server (JSON-RPC 2.0 over stdio) for the RAC4
  * (Ratchet: Deadlocked) decomp workbench.
  *
- * Design note: the RAC4 Workbench is a Rust/egui GUI that drives the
+ * Design note: the Deadlocked Workbench is a Rust/egui GUI that drives the
  * rac4-decomp repo's Python tooling. It has no IPC channel and no live EE
  * CPU state (it is a static decompilation front end, not an emulator), so
  * this server is a STANDALONE SIDECAR that reads the repo directly. No

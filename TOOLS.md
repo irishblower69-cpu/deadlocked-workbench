@@ -1,4 +1,4 @@
-# Rac4 Workbench — tool reference
+# Deadlocked Workbench — tool reference
 
 The workbench is a front end over the rac4-decomp repository's own tooling: it
 never edits the repo's scripts, and candidate C files are written only to

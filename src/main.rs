@@ -1,6 +1,6 @@
 #![windows_subsystem = "windows"]
 
-//! Rac4 Workbench: the one window for working the Ratchet: Deadlocked decompilation.
+//! Deadlocked Workbench: the one window for working the Ratchet: Deadlocked decompilation.
 //! Setup and build, the progress reports, the function browser, the try loop, wave
 //! planning and claims, the OpenRAC-side checks, and a live log of every command.
 
@@ -2497,7 +2497,7 @@ impl App {
                     return;
                 }
                 let Some(script) = update_script() else {
-                    jobs::note(&self.log, "update-from-openrac.py was not found in the Rac4 Workbench folder");
+                    jobs::note(&self.log, "update-from-openrac.py was not found in the Deadlocked Workbench folder");
                     return;
                 };
                 let mut args = vec![
@@ -5185,7 +5185,7 @@ impl App {
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.add_space(3.0);
             ui.horizontal(|ui| {
-                ui.heading("Rac4 Workbench");
+                ui.heading("Deadlocked Workbench");
                 ui.label(RichText::new("Ratchet: Deadlocked decompilation: setup · build · progress · try · waves · claims").weak());
             });
             // wrapped, or a small window cuts the last tabs off
@@ -5283,13 +5283,13 @@ impl App {
 fn main() -> eframe::Result<()> {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Rac4 Workbench")
+            .with_title("Deadlocked Workbench")
             .with_inner_size([1300.0, 820.0])
             .with_min_inner_size([900.0, 560.0]),
         centered: true,
         ..Default::default()
     };
-    eframe::run_native("Rac4 Workbench", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+    eframe::run_native("Deadlocked Workbench", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
 }
 
 #[cfg(test)]

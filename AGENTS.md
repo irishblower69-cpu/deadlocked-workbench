@@ -6,7 +6,7 @@ The setup for other PCs, and the `rac4-workbench-setup` repository, must always 
 Workbench. With each commit here:
 
 1. Edit setup files only in `portable/`. All other copies are written from it.
-2. Before the commit: `python update-setup.py --build`. Commit `bin/Rac4 Workbench.exe` if it changed.
+2. Before the commit: `python update-setup.py --build`. Commit `bin/Deadlocked Workbench.exe` if it changed.
 3. After the commit: `python update-setup.py`. It makes the setup from that commit, writes the
    packages to the shared folder, and updates the clone of `rac4-workbench-setup` beside this folder,
    with the added, changed and removed files in `CHANGES.md`. When neither the port nor Ghidra

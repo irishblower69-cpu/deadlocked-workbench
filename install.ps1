@@ -1,10 +1,10 @@
-# Builds Rac4 Workbench, copies it to bin\ and creates Desktop and Start Menu shortcuts.
+# Builds Deadlocked Workbench, copies it to bin\ and creates Desktop and Start Menu shortcuts.
 # Usage:  powershell -ExecutionPolicy Bypass -File install.ps1 [-NoBuild] [-NoShortcuts]
 param([switch]$NoBuild, [switch]$NoShortcuts)
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 $bin = Join-Path $root 'bin'
-$exe = Join-Path $bin 'Rac4 Workbench.exe'
+$exe = Join-Path $bin 'Deadlocked Workbench.exe'
 
 if (-not $NoBuild) {
     Push-Location $root
@@ -21,11 +21,11 @@ if (-not $NoShortcuts) {
     $shell = New-Object -ComObject WScript.Shell
     $places = @(
         [Environment]::GetFolderPath('Desktop'),
-        (Join-Path ([Environment]::GetFolderPath('Programs')) 'Rac4 Workbench')
+        (Join-Path ([Environment]::GetFolderPath('Programs')) 'Deadlocked Workbench')
     )
     foreach ($dir in $places) {
         New-Item -ItemType Directory -Force $dir | Out-Null
-        $lnk = $shell.CreateShortcut((Join-Path $dir 'Rac4 Workbench.lnk'))
+        $lnk = $shell.CreateShortcut((Join-Path $dir 'Deadlocked Workbench.lnk'))
         $lnk.TargetPath = $exe
         $lnk.WorkingDirectory = $bin
         $lnk.IconLocation = "$exe,0"

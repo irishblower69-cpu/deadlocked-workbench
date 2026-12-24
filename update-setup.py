@@ -30,11 +30,11 @@ from places import home_of, port_folder
 
 HERE = Path(__file__).resolve().parent
 BASE = HERE.parent
-EXE = "bin/Rac4 Workbench.exe"
+EXE = "bin/Deadlocked Workbench.exe"
 CODE = ["src", "Cargo.toml", "Cargo.lock", ".cargo", "build.rs"]
 SETUP = ("setup.ps1", "SETUP.cmd", "README.txt")
 SUMS = "packages/SHA256SUMS.txt"
-ORIGIN = "https://github.com/heai25/rac4-workbench.git"
+ORIGIN = "https://github.com/irishblower69-cpu/deadlocked-workbench.git"
 TITLE = "# What changed in the setup\n\nNewest first. Written by update-setup.py in rac4-workbench.\n"
 
 
@@ -64,12 +64,12 @@ def build():
     if old.is_file():  # renaming also works while it runs
         for n in ("", *range(2, 10)):
             try:
-                os.replace(old, old.with_name(f"Rac4 Workbench.previous{n}.exe"))
+                os.replace(old, old.with_name(f"Deadlocked Workbench.previous{n}.exe"))
                 break
             except PermissionError:  # an open window still runs that older copy: take another name
                 continue
         else:
-            sys.exit("close the open Rac4 Workbench windows, then build again")
+            sys.exit("close the open Deadlocked Workbench windows, then build again")
     shutil.copy2(new, old)
     return f"new build in {EXE}; commit it with the change"
 

@@ -1,4 +1,4 @@
-# Sets up Rac4 Workbench on this PC from the packages beside this script.
+# Sets up Deadlocked Workbench on this PC from the packages beside this script.
 # Double-click SETUP.cmd to run it. Nothing here needs administrator rights.
 #   -Dest <folder>      where the folders go (default: Desktop in your user folder, or C:\Rac4
 #                       when the user name has a space or an accented letter in it)
@@ -24,7 +24,7 @@ $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
 if (-not [Environment]::Is64BitOperatingSystem) { throw 'This needs 64-bit Windows.' }
 if (-not (Test-Path $tar)) { throw 'This needs Windows 10 (version 1803) or newer.' }
-if (-not $DataRoot -and -not $ListDependencies -and (Get-Process 'Rac4 Workbench' -ErrorAction SilentlyContinue)) { throw 'Close Rac4 Workbench, then run this again.' }
+if (-not $DataRoot -and -not $ListDependencies -and (Get-Process 'Deadlocked Workbench', 'Rac4 Workbench' -ErrorAction SilentlyContinue)) { throw 'Close the Workbench, then run this again.' }
 
 # What the packages cannot carry, because Windows itself has to install it. Python, Git and Java are in them.
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -250,7 +250,7 @@ $ErrorActionPreference = 'Stop'
 $start = Join-Path $Dest 'Start Ghidra.cmd'
 [IO.File]::WriteAllText($start, @"
 @echo off
-rem Starts Ghidra with the Java and Python that came with Rac4 Workbench.
+rem Starts Ghidra with the Java and Python that came with Deadlocked Workbench.
 set "RT=%~dp0rac4-workbench\runtime"
 for /d %%J in ("%RT%\jdk-*") do set "JAVA_HOME=%%J"
 set "PATH=%JAVA_HOME%\bin;%RT%\Python312;%PATH%"
@@ -280,12 +280,12 @@ $own = @("$($j.extra_env)" -split "`n" | Where-Object { $_ -and $_ -notmatch '^(
 $j.extra_env = (@($wslLines) + $own) -join "`n"
 [IO.File]::WriteAllText($sfile, ($j | ConvertTo-Json -Depth 10))
 
-$exe = Join-Path $wb 'bin\Rac4 Workbench.exe'
+$exe = Join-Path $wb 'bin\Deadlocked Workbench.exe'
 if (-not $NoShortcut) {
     $shell = New-Object -ComObject WScript.Shell
-    foreach ($dir in [Environment]::GetFolderPath('Desktop'), (Join-Path ([Environment]::GetFolderPath('Programs')) 'Rac4 Workbench')) {
+    foreach ($dir in [Environment]::GetFolderPath('Desktop'), (Join-Path ([Environment]::GetFolderPath('Programs')) 'Deadlocked Workbench')) {
         New-Item -ItemType Directory -Force $dir | Out-Null
-        $lnk = $shell.CreateShortcut((Join-Path $dir 'Rac4 Workbench.lnk'))
+        $lnk = $shell.CreateShortcut((Join-Path $dir 'Deadlocked Workbench.lnk'))
         $lnk.TargetPath = $exe
         $lnk.WorkingDirectory = Split-Path $exe
         $lnk.IconLocation = "$exe,0"
@@ -337,4 +337,4 @@ if (-not $wslOk) {
 }
 if ($restart) { Write-Host 'Restart this PC, then run SETUP.cmd once more: it finishes the Linux compilers and keeps everything else.' -ForegroundColor Yellow }
 if ($bad) { Write-Host "$bad check(s) failed; see above." -ForegroundColor Red; exit 1 }
-Write-Host 'Done. Start Rac4 Workbench from the shortcut on your Desktop.' -ForegroundColor Green
+Write-Host 'Done. Start Deadlocked Workbench from the shortcut on your Desktop.' -ForegroundColor Green

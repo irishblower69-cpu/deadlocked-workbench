@@ -5,7 +5,7 @@ newline-delimited stdio) and exposes the RAC4 decomp repo to Hermes Agent.
 
 ## Why a sidecar (and not an attach)
 
-The RAC4 Workbench is a Rust/egui GUI that drives the rac4-decomp repo's
+The Deadlocked Workbench is a Rust/egui GUI that drives the rac4-decomp repo's
 Python tooling. It has **no IPC channel** and **no live EE CPU state** — it is
 a static decompilation front end, not an emulator. So this server attaches to
 nothing: it reads the repo directly. That also means it works whether or not
