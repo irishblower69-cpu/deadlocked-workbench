@@ -60,3 +60,8 @@ src/overlays/shared/L00_006CC2C8.c
 src/overlays/shared/L00_006F3990.c
 src/overlays/shared/L00_00605998.c
 src/overlays/shared/L00_0066AA4C.c
+src/game/004DFF1C.c
+src/game/0052515C.c
+src/game/00469880.c
+src/overlays/l00_multiplayer_menu/L00_006CDE8C.c
+src/overlays/shared/L01_0066F940.c
