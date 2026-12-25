@@ -559,6 +559,8 @@ impl App {
         app.refresh();
         app.refresh_bulk();
         app.scan_games();
+        // recount the reports in the background so the Progress tab is current every time it opens
+        app.start_progress_check(false);
         app
     }
 
@@ -2788,7 +2790,9 @@ impl App {
     }
 
     /// Bring everything on the Progress tab up to date (progress_check.py); poll() reloads it at the end.
-    fn progress_check(&mut self) {
+    /// Recount US and PAL and rewrite both reports. `focus` moves to the Progress tab, where the
+    /// result is shown; the start-up refresh passes false so the app stays on the tab it opened with.
+    fn start_progress_check(&mut self, focus: bool) {
         let wd = self.ghidra_workdir();
         let script = wd.join("progress_check.py");
         if let Err(e) = write_ghidra_scripts(&wd).and_then(|_| std::fs::write(&script, include_str!("../progress_check.py"))) {
@@ -2805,8 +2809,13 @@ impl App {
             wd.join("progress_check.txt").display().to_string(),
         ];
         let c = self.py(args, PROGRESS_CHECK);
+        let stay = self.tab; // run() shows the Console; keep this tab unless we mean to focus
         self.run(c);
-        self.tab = Tab::Progress; // its result is shown there
+        self.tab = if focus { Tab::Progress } else { stay };
+    }
+
+    fn progress_check(&mut self) {
+        self.start_progress_check(true);
     }
 
     fn progress_tab(&mut self, ui: &mut egui::Ui) {
