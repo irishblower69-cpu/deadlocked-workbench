@@ -1,14 +1,29 @@
 # Files OpenRAC still has that were removed from the port folder on purpose. update-from-openrac.py does not
 # add them again. One path per line, from the port folder. Take a line out to get that file back.
-# 2026-12-23: tail fragments of functions that other files match whole; L14_003C7568.c is the same code as L11_003C5068.c.
+# 2026-12-23: tail fragments of functions that other files match whole.
 src/game/0051AE08.c
 src/overlays/l00_multiplayer_menu/L00_00528554.c
 src/overlays/shared/L00_0058E0A4.c
-src/overlays/shared/L00_006ACA78.c
 src/overlays/shared/L00_006EE734.c
-src/overlays/shared/L00_006FF274.c
 src/overlays/shared/L11_003C5088.c
 src/overlays/shared/L11_004928A0.c
-src/overlays/shared/L14_003C7568.c
 src/overlays/shared/L41_003E06F8.c
 src/overlays/shared/L41_00440F00.c
+# 2026-12-24: more tail pieces; the first part of each branches into them, so the whole function counts their bytes.
+src/game/00476F80.c
+src/game/00489E1C.c
+src/game/0048EB90.c
+src/game/00490944.c
+src/game/0049094C.c
+src/game/00490954.c
+src/game/004978B8.c
+src/game/00498570.c
+src/game/00498578.c
+src/game/004D0C08.c
+src/game/004E2488.c
+src/game/00503E70.c
+src/game/00515780.c
+src/game/00549C0C.c
+src/overlays/l00_multiplayer_menu/L00_00713D9C.c
+src/overlays/shared/L00_005C1D90.c
+src/overlays/shared/L01_003C90CC.c

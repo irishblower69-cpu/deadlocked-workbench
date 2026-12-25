@@ -1,35 +1,42 @@
 #!/usr/bin/env python3
-"""Bring every function of OpenRAC/rac4-decomp into the port folder the Deadlocked Workbench shows, and update its progress bars.
+"""Add the functions of OpenRAC/rac4-decomp that the port folder does not have yet, and update its progress bars.
 
-    python update-from-openrac.py              # download, merge, rewrite the progress reports
-    python update-from-openrac.py --preview    # only say what would change
+    python update-from-openrac.py              # download, compare, add, remove the download
+    python update-from-openrac.py --preview    # only say what would be added
 
-Your own work is kept. A file is replaced only when your copy is exactly some earlier version from the OpenRAC history (line
-endings aside), so nothing you wrote can be lost. Files you edited or added stay as they are and are listed. The tools and headers
-work together, so one that both you and OpenRAC changed gets both sets of changes; if they touch the same lines, yours stays and
-the file is named, because the other new tools may need OpenRAC's. A file listed in removed-on-purpose.txt (beside this
-script) that the port folder does not have is not added again. Everything that is
-replaced or removed is saved first in <port>\\build\\openrac-backups. If a step fails, the port folder is put back.
+It only adds. OpenRAC's current version is downloaded fresh into a temporary folder every time, compared with the port folder,
+and deleted at the end, also when something fails. None of your C files is replaced, renamed or removed, and neither are your
+function lists. A function counts as yours when a file of yours matches its place on the disc, whatever the file is called.
+
+A new function may need a header of OpenRAC's. A new header is added. One that you have is only touched when OpenRAC's has every
+line of yours and more; otherwise yours stays and the function is listed as waiting. Files named in removed-on-purpose.txt
+(beside this script) are not added. The few files that do change are saved first in <port>\\build\\openrac-backups, and if
+a step fails or a total would go down, the port folder is put back as it was.
 """
 import argparse
 import datetime
-import hashlib
 import json
 import os
+import re
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from places import home_of, port_folder
+from places import port_folder
 
 URL = "https://git.openrac.dev/OpenRAC/rac4-decomp.git"
-TOPS = ("src", "nonmatching", "include", "config", "tools")
-SKIP = ("tools/ext/",)
-TOGETHER = ("tools/", "include/")      # files that only work with each other's current version
-MAPS = ("config/us/map.tsv", "config/pal/map.tsv")
+TOPS = ("src", "include", "config/us/map.tsv", "config/pal/map.tsv", "tools/cc.sh")
+MAPS = {"us": "config/us/map.tsv", "pal": "config/pal/map.tsv"}
+REPORTS = {"us": "progress/report.json", "pal": "progress/pal/report.json"}
 REMOVED = Path(__file__).resolve().parent / "removed-on-purpose.txt"
+INCLUDE = re.compile(r'^\s*#\s*include\s*"([^"]+)"', re.M)
+MARKER = re.compile(r"@[a-z][a-z0-9-]*")
 
 
 def settings_repo():
@@ -40,307 +47,320 @@ def settings_repo():
         return str(port_folder())
 
 
-def git(clone, *args, data=None):
-    r = subprocess.run(["git", "-C", str(clone), *args], input=data, capture_output=True,
-                       env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
-    if r.returncode:
-        sys.exit("git %s failed: %s" % (args[0], r.stderr.decode("utf-8", "replace").strip()))
-    return r.stdout
-
-
-def removed_on_purpose():
-    """The paths of REMOVED: files the port folder dropped although OpenRAC still has them."""
-    lines = REMOVED.read_text("utf-8-sig").splitlines() if REMOVED.is_file() else []
-    return {l.strip().replace("\\", "/") for l in lines if l.strip() and not l.strip().startswith("#")}
-
-
 def lf(b):
     return b if b"\0" in b else b.replace(b"\r\n", b"\n")
 
 
-def blob_id(b):
-    return hashlib.sha1(b"blob %d\0" % len(b) + b).hexdigest()
+def git(*args, data=None):
+    r = subprocess.run(["git", *args], input=data, capture_output=True, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+    if r.returncode:
+        raise RuntimeError("git %s failed: %s" % (args[0], r.stderr.decode("utf-8", "replace").strip()[-600:]))
+    return r.stdout
 
 
-def fetch(clone):
-    if (clone / ".git").exists():
-        print("Downloading the latest changes ...", flush=True)
-        if git(clone, "rev-parse", "--is-shallow-repository").strip() == b"true":
-            git(clone, "fetch", "--quiet", "--unshallow", URL)
-        git(clone, "fetch", "--quiet", URL, "+HEAD:refs/workbench/upstream")
-    else:
-        if clone.exists() and any(clone.iterdir()):
-            sys.exit("%s exists but is not a git clone. Choose another folder with --clone." % clone)
-        print("Cloning %s ..." % URL, flush=True)
-        r = subprocess.run(["git", "clone", "--quiet", URL, str(clone)], env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
-        if r.returncode:
-            sys.exit("The clone failed.")
-        git(clone, "update-ref", "refs/workbench/upstream", "HEAD")
-    return "refs/workbench/upstream"
+def remove_download(folder):
+    """Delete the temporary folder. git marks its files read-only, which Windows does not delete as they are."""
+    def again(func, path, _error):
+        os.chmod(path, stat.S_IWRITE)
+        func(path)
+    for _ in range(5):
+        try:
+            shutil.rmtree(folder, onerror=again)
+            print("Removed the downloaded OpenRAC files.")
+            return
+        except OSError:
+            time.sleep(1)                      # a virus scanner may still hold a file
+    print("Could not remove the download; it can be deleted by hand: %s" % folder)
 
 
-def upstream_files(clone, ref):
-    """{path: (blob id, bytes)} of the folders that matter, read from git itself (the clone's working files are not used)."""
+def download(folder):
+    """{path: bytes} of OpenRAC's newest version, and its commit."""
+    clone = str(Path(folder) / "openrac.git")
+    git("clone", "--quiet", "--bare", "--depth", "1", URL, clone)
+    commit = git("-C", clone, "log", "-1", "--format=%h, %cd, %s", "--date=format:%Y-%m-%d %H:%M").decode("utf-8", "replace").strip()
     ids = {}
-    for rec in git(clone, "ls-tree", "-r", "-z", ref, "--", *TOPS).split(b"\0"):
+    for rec in git("-C", clone, "ls-tree", "-r", "-z", "HEAD", "--", *TOPS).split(b"\0"):
         if rec:
             meta, path = rec.split(b"\t", 1)
             mode, kind, oid = meta.decode().split()
-            path = path.decode("utf-8")
-            if kind == "blob" and mode != "120000" and not path.startswith(SKIP):
-                ids[path] = oid
+            if kind == "blob" and mode != "120000":
+                ids[path.decode("utf-8")] = oid
     want = sorted(set(ids.values()))
-    raw, blobs, at = git(clone, "cat-file", "--batch", data=("\n".join(want) + "\n").encode()), {}, 0
+    raw, blobs, at = git("-C", clone, "cat-file", "--batch", data=("\n".join(want) + "\n").encode()), {}, 0
     for _ in want:
         end = raw.index(b"\n", at)
         oid, _kind, size = raw[at:end].decode().split()
         blobs[oid] = raw[end + 1:end + 1 + int(size)]
         at = end + 2 + int(size)
-    return {p: (o, lf(blobs[o])) for p, o in ids.items()}
-
-
-def past_files(clone, ref):
-    """Every (path, blob) OpenRAC ever had. The path counts: a file of yours can hold the same C as OpenRAC's file for the
-    other disc, and must not be taken for an old copy of that one."""
-    raw = git(clone, "log", "-m", "-z", "--raw", "--no-abbrev", "--no-renames", "--format=", ref, "--", *TOPS).decode("utf-8", "replace").split("\0")
-    found, i = set(), 0
-    while i + 1 < len(raw):
-        meta = raw[i].strip()
-        if not meta.startswith(":"):
-            i += 1
-            continue
-        old, new = meta.split()[2:4]
-        found.update({(raw[i + 1], old), (raw[i + 1], new)})
-        i += 2
-    return found
-
-
-def combine(clone, path, mine, new, past):
-    """Your changed copy of a tool with OpenRAC's changes added, or None when the two do not combine by themselves. The start
-    of both is the earlier OpenRAC version nearest to yours."""
-    lines, bases = set(mine.splitlines()), []
-    for oid in past:
-        old = lf(git(clone, "cat-file", "blob", oid))
-        if old != new:
-            bases.append((len(lines ^ set(old.splitlines())), oid, old))
-    if not bases:
-        return None
-    with tempfile.TemporaryDirectory() as folder:
-        names = []
-        for name, data in (("mine", mine), ("base", min(bases)[2]), ("new", new)):
-            names.append(str(Path(folder) / name))
-            Path(names[-1]).write_bytes(data)
-        r = subprocess.run(["git", "merge-file", "-p", *names], capture_output=True)
-    if r.returncode:
-        return None
-    if path.endswith(".py"):
-        try:
-            compile(r.stdout, path, "exec")
-        except (SyntaxError, ValueError):
-            return None
-    return r.stdout
+    return {p: lf(blobs[o]) for p, o in ids.items()}, commit
 
 
 def port_files(port):
     out = {}
-    for top in TOPS:
-        for folder, dirs, names in os.walk(port / top):
+    for top in ("src", "include"):
+        for folder, _dirs, names in os.walk(port / top):
             rel = Path(folder).relative_to(port).as_posix()
-            dirs[:] = [d for d in dirs if d != "__pycache__" and not (rel + "/" + d + "/").startswith(SKIP)]
             for n in names:
-                out[rel + "/" + n] = (Path(folder) / n).read_bytes()
+                out[rel + "/" + n] = lf((Path(folder) / n).read_bytes())
+    for p in (*MAPS.values(), "tools/cc.sh"):
+        out[p] = lf((port / p).read_bytes())
     return out
 
 
+def removed_on_purpose():
+    lines = REMOVED.read_text("utf-8-sig").splitlines() if REMOVED.is_file() else []
+    return {l.strip().replace("\\", "/") for l in lines if l.strip() and not l.strip().startswith("#")}
+
+
 def rows_of(text):
-    return [l for l in text.decode("utf-8").splitlines() if l.strip() and not l.startswith("#")]
+    return [l.split("\t") for l in text.decode("utf-8").splitlines() if l.strip() and not l.startswith("#")]
 
 
-def merge_map(ours, theirs, kept, final):
-    """OpenRAC's table, with your own rows for the files you kept. A kept file without a row of its own gets none: OpenRAC's
-    result is for OpenRAC's C, not yours."""
-    head = [l for l in theirs.decode("utf-8").splitlines() if l.startswith("#")]
-    mine = [l for l in rows_of(ours) if l.split("\t")[1] in kept]
-    names = {l.split("\t")[0] for l in mine}      # one row per function: yours, where you have one
-    rows = [l for l in rows_of(theirs) if l.split("\t")[1] in final and l.split("\t")[1] not in kept and l.split("\t")[0] not in names]
-    return ("\n".join(head + rows + mine) + "\n").encode("utf-8")
+def places(row):
+    """[(program and section, start, end)] of a matched row."""
+    out = []
+    if len(row) > 4 and row[2] == "match":
+        for p in row[4].split(","):
+            program, section, address, size = p.split(":")
+            out.append((program + ":" + section, int(address, 16), int(address, 16) + int(size)))
+    return out
 
 
-def matched_twice(text):
-    """Places with C from two different files: (place) -> files."""
-    seen = {}
-    for l in rows_of(text):
-        c = l.split("\t")
-        if len(c) > 4 and c[2] == "match":
-            for place in c[4].split(","):
-                seen.setdefault(place, set()).add(c[1])
-    return {p: f for p, f in seen.items() if len(f) > 1}
+class Covered:
+    """The bytes of the disc that files of the port folder match."""
+
+    def __init__(self, rows):
+        self.at = {}
+        for r in rows:
+            self.add(r)
+
+    def add(self, row):
+        for where, start, end in places(row):
+            for block in range(start >> 12, (end - 1 >> 12) + 1):
+                self.at.setdefault((where, block), []).append((start, end))
+
+    def has(self, place):
+        where, start, end = place
+        return any(a < end and start < b for block in range(start >> 12, (end - 1 >> 12) + 1)
+                   for a, b in self.at.get((where, block), ()))
+
+
+def only_adds(mine, new):
+    """True when NEW has every line of MINE, in the same order: taking it loses nothing."""
+    rest = iter(new.splitlines())
+    return all(any(line == other for other in rest) for line in mine.splitlines())
+
+
+def needed(path, theirs):
+    """The files of OpenRAC's include/ that a C file uses, through other headers too."""
+    seen, todo = set(), [path]
+    while todo:
+        for name in INCLUDE.findall(theirs[todo.pop()].decode("utf-8", "replace")):
+            p = "include/" + name
+            if p in theirs and p not in seen:
+                seen.add(p)
+                todo.append(p)
+    return seen
+
+
+def markers(data):
+    """The compiler markers (@ee29, @stackargs ...) of a file's cflags line."""
+    head = "\n".join(data.decode("utf-8", "replace").split("\n")[:3])
+    m = re.search(r"/\* cflags: (.*?) \*/", head)
+    return set(MARKER.findall(m[1])) if m else set()
+
+
+def add_rows(ours, theirs, new_files):
+    """Your table with OpenRAC's rows for the added files. A function's row as a near miss gives way to its match; every
+    other line of yours stays as it is."""
+    rows = {r[0]: "\t".join(r) for r in rows_of(theirs) if r[1] in new_files}
+    out = []
+    for line in ours.decode("utf-8").splitlines():
+        name = line.split("\t")[0]
+        out.append(rows.pop(name) if name in rows and not line.startswith("#") else line)
+    return ("\n".join(out + list(rows.values())) + "\n").encode("utf-8")
+
+
+def compare(ours, theirs, dropped):
+    """What to add: ({path: data}, [waiting: (path, reason)], [names skipped on purpose], {path: matched functions})."""
+    our_rows = {v: rows_of(ours[p]) for v, p in MAPS.items()}
+    their_rows = {v: rows_of(theirs[p]) for v, p in MAPS.items()}
+    covered = {v: Covered(r) for v, r in our_rows.items()}
+    # the C symbols of your own files: a second definition would not link
+    symbols = {r[0]: r[1] for rs in our_rows.values() for r in rs if r[1].startswith("src/") and r[1] in ours}
+    by_file = {}
+    for v, rs in their_rows.items():
+        for r in rs:
+            if r[1].startswith("src/") and r[1] in theirs and r[1] not in ours:
+                by_file.setdefault(r[1], []).append((v, r))
+    write, waiting, skipped, functions = {}, [], [], {}
+    have = {m for m in MARKER.findall(ours["tools/cc.sh"].decode("utf-8", "replace"))}
+    for path, rs in sorted(by_file.items()):
+        found = [(v, r, p) for v, r in rs for p in places(r)]
+        fresh = [(v, r) for v, r, p in found if not covered[v].has(p)]
+        if not fresh:
+            continue                               # nothing matched in it, or you match all of it
+        if path in dropped:
+            skipped.append(path)
+            continue
+        if len(fresh) != len(found):
+            waiting.append((path, "part of it is matched by a file of yours"))
+            continue
+        same = sorted({symbols[r[0]] for _, r in rs if r[0] in symbols})
+        if same:
+            waiting.append((path, "you have your own C for it: " + ", ".join(same)))
+            continue
+        missing = markers(theirs[path]) - have
+        if missing:
+            waiting.append((path, "your tools/cc.sh does not know " + ", ".join(sorted(missing))))
+            continue
+        headers, held = {}, []
+        for h in needed(path, theirs):
+            mine = write.get(h, ours.get(h))
+            if mine == theirs[h]:
+                continue
+            if mine is None or only_adds(mine, theirs[h]):
+                headers[h] = theirs[h]
+            else:
+                held.append(h)
+        if held:
+            waiting.append((path, "needs OpenRAC's version of " + ", ".join(sorted(held)) + ", and yours has changes of its own"))
+            continue
+        write.update(headers)
+        write[path] = theirs[path]
+        functions[path] = sorted({r[0] for _, r in fresh})
+        for v, r in rs:
+            covered[v].add(r)
+    return write, waiting, skipped, functions
 
 
 def bars(port, version):
-    p = port / "progress" / ("" if version == "us" else version) / "report.json"
     try:
-        m = json.loads(p.read_text("utf-8"))["measures"]
-        return m["matched_functions"], m["total_functions"], m["matched_code_percent"]
+        m = json.loads((port / REPORTS[version]).read_text("utf-8"))["measures"]
+        return int(m["matched_functions"]), int(m["total_functions"]), int(m["matched_code"]), float(m["matched_code_percent"])
     except (OSError, ValueError, KeyError):
-        return 0, 0, 0.0
+        return 0, 0, 0, 0.0
 
 
-def progress(port, *args):
-    r = subprocess.run([sys.executable, str(port / "tools" / "progress.py"), *args], cwd=port, capture_output=True, text=True,
-                       encoding="utf-8", errors="replace", env={**os.environ, "PYTHONIOENCODING": "utf-8"})
-    if "--check" in args:
-        out = r.stderr + r.stdout
-        if "Traceback" in out:
-            raise RuntimeError(out[-1500:])
-        return sorted({l.split("(")[1].split(")")[0] for l in out.splitlines() if "no up-to-date row" in l and "(" in l})
-    if r.returncode:
-        raise RuntimeError("progress.py %s failed:\n%s" % (" ".join(args), (r.stderr or r.stdout)[-1500:]))
+def progress(port, version):
+    """Rewrite one report and check it; returns the check's complaints. The Workbench may be reading the file at that moment,
+    so try a few times."""
+    for left in (3, 2, 1, 0):
+        r = subprocess.run([sys.executable, str(port / "tools" / "progress.py"), "--version", version, "--write", "--check"], cwd=port,
+                           capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           env={**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"})
+        if not r.returncode:
+            return ""
+        if "OSError" not in r.stderr and "PermissionError" not in r.stderr:
+            break
+        if left:
+            time.sleep(1)
+    found = [l for l in (r.stdout + "\n" + r.stderr).splitlines() if l.startswith("error:")]
+    if not found or "Traceback" in r.stderr:
+        raise RuntimeError("progress.py failed for %s:\n%s" % (version.upper(), (r.stderr or r.stdout)[-1500:]))
+    return "\n".join(found)
+
+
+def put(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--repo", default=settings_repo(), help="the port folder (default: the one set in the Workbench)")
-    ap.add_argument("--clone", help="where OpenRAC's repo is kept (default: rac4-decomp-openrac beside the port folder or the Workbench)")
     ap.add_argument("--preview", action="store_true", help="change nothing in the port folder")
     a = ap.parse_args()
     port = Path(a.repo).resolve()
-    clone = Path(a.clone).resolve() if a.clone else home_of("rac4-decomp-openrac", [port.parent]) / "rac4-decomp-openrac"
-    if not (port / "tools" / "progress.py").is_file() or not (port / MAPS[0]).is_file():
+    if not (port / "tools" / "progress.py").is_file() or not all((port / m).is_file() for m in MAPS.values()):
         sys.exit("%s does not look like the rac4 port folder." % port)
-    if port == clone:
-        sys.exit("The port folder and the clone must be two different folders.")
 
-    ref = fetch(clone)
-    print("Comparing functions ...", flush=True)
-    theirs, ours = upstream_files(clone, ref), port_files(port)
-    history = past_files(clone, ref)
+    folder = tempfile.mkdtemp(prefix="openrac-fetch-")
+    try:
+        print("Downloading OpenRAC's newest version ...", flush=True)
+        theirs, commit = download(folder)
+    except RuntimeError as e:
+        sys.exit("The download failed; nothing was changed.\n%s" % e)
+    finally:
+        remove_download(folder)
+    print("OpenRAC is at %s" % commit)
+    print("Comparing with your build ...", flush=True)
+    ours = port_files(port)
+    write, waiting, skipped, functions = compare(ours, theirs, removed_on_purpose())
 
-    write, remove, kept, combined, clash = {}, [], [], [], []
-    dropped, skipped = removed_on_purpose(), []
-    past = {}
-    for p, oid in history:
-        if p.startswith(TOGETHER) and oid.strip("0"):
-            past.setdefault(p, set()).add(oid)
-    added = updated = 0
-    for path, (oid, data) in theirs.items():
-        if path in MAPS:
-            continue
-        if path not in ours:
-            if path in dropped:
-                skipped.append(path)
-                continue
-            write[path] = data
-            added += path.startswith("src/")
-            continue
-        mine = lf(ours[path])
-        if mine == data:
-            continue
-        if (path, blob_id(mine)) in history:
-            write[path] = data
-            updated += path.startswith("src/")
-        elif path.startswith(TOGETHER):
-            both = combine(clone, path, mine, data, past.get(path, ()))
-            if both is None:
-                clash.append(path)
-            elif both != mine:
-                write[path] = both
-                combined.append(path)
-            else:
-                kept.append(path)        # yours has all of OpenRAC's changes already
-        else:
-            kept.append(path)
-    for path, data in ours.items():
-        if path in theirs or path in MAPS:
-            continue
-        if path.startswith(("src/", "nonmatching/")) and (path, blob_id(lf(data))) in history:
-            remove.append(path)          # OpenRAC renamed it, or it is matched now
-        elif path.startswith(("src/", "nonmatching/")):
-            kept.append(path)
-
-    final = (set(ours) | set(write)) - set(remove)
-    twice = {}
-    for m in MAPS:
-        merged = merge_map(lf(ours[m]), theirs[m][1], set(kept), final)
-        if merged != lf(ours[m]):
-            write[m] = merged
-        before = matched_twice(theirs[m][1])
-        for place, files in matched_twice(merged).items():
-            if place not in before:
-                twice[place] = files
-
-    print("\nNew functions' C files:      %d" % added)
-    print("Updated C files:             %d" % updated)
-    print("Outdated files to remove:    %d" % len(remove))
-    print("Your own files, kept:        %d" % len(kept))
-    for k in kept:
-        print("    " + k)
+    names = sorted({n for ns in functions.values() for n in ns})
+    print("\nFunctions you do not have:   %d, in %d files" % (len(names), len(functions)))
+    for path, ns in functions.items():
+        print("    %s   %s" % (path, ", ".join(ns)))
+    headers = [p for p in write if p.startswith("include/")]
+    if headers:
+        print("Headers they need:")
+        for h in headers:
+            print("    %s (%s)" % (h, "lines added, yours all kept" if h in ours else "new"))
+    if waiting:
+        print("Not added, look at these by hand:")
+        for path, why in waiting:
+            print("    %s: %s" % (path, why))
     if skipped:
-        print("Removed on purpose, not added again (%s):" % REMOVED.name)
-        for k in skipped:
-            print("    " + k)
-    if combined:
-        print("Your tools and headers that got OpenRAC's changes added to yours:")
-        for k in combined:
-            print("    " + k)
-    if clash:
-        print("CHECK THESE: you and OpenRAC changed the same lines. Yours was kept, and the updated tools may not work with it:")
-        for k in clash:
-            print("    " + k)
-    if twice:
-        print("Your file and an OpenRAC file match the same function (counted once):")
-        for files in sorted({tuple(sorted(f)) for f in twice.values()}):
-            print("    " + "  =  ".join(files))
-    old = {v: bars(port, v) for v in ("us", "pal")}
+        print("Left out on purpose (%s): %d" % (REMOVED.name, len(skipped)))
     if a.preview:
         print("\nPreview only: nothing in %s was changed." % port)
         return
+    if not functions:
+        print("\nYou have everything already. Nothing was changed.")
+        return
 
-    reports = [p for p in ("progress/report.json", "progress/pal/report.json") if (port / p).is_file()]
-    touched = {p: (port / p).read_bytes() for p in reports}
-    for p in list(write) + remove:
-        if p in ours:
-            touched[p] = ours[p]
-    if write or remove:
-        folder = port / "build" / "openrac-backups"
-        folder.mkdir(parents=True, exist_ok=True)
-        backup = folder / (datetime.datetime.now().strftime("%Y%m%d-%H%M%S") + ".zip")
-        with zipfile.ZipFile(backup, "w", zipfile.ZIP_DEFLATED) as z:
-            for p, data in touched.items():
-                z.writestr(p, data)
-        print("\nBackup: %s" % backup)
-    try:
-        for p, data in write.items():
-            dest = (port / p).resolve()
-            if port not in dest.parents:
-                raise RuntimeError("refused a path outside the port folder: " + p)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(data)
-        for p in remove:
-            (port / p).unlink()
-        print("Updating the progress bars ...", flush=True)
-        unscored = {}
-        for v in ("us", "pal"):
-            progress(port, "--version", v, "--write")
-            unscored[v] = progress(port, "--version", v, "--check")
-    except BaseException as e:
+    old = {v: bars(port, v) for v in MAPS}
+    can_change = {*MAPS.values(), *REPORTS.values(), *headers}
+    saved = {p: (port / p).read_bytes() for p in can_change if (port / p).is_file()}
+    backup = port / "build" / "openrac-backups" / (datetime.datetime.now().strftime("%Y%m%d-%H%M%S") + ".zip")
+    backup.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(backup, "w", zipfile.ZIP_DEFLATED) as z:
+        for p, data in saved.items():
+            z.writestr(p, data)
+    print("\nBackup of the files that change: %s" % backup)
+
+    def back():
         for p in write:
-            if p not in touched:
+            if p not in saved:
                 (port / p).unlink(missing_ok=True)
-        for p, data in touched.items():
-            (port / p).parent.mkdir(parents=True, exist_ok=True)
-            (port / p).write_bytes(data)
+        for p, data in saved.items():
+            put(port / p, data)
+
+    try:
+        while True:
+            for m in MAPS.values():
+                write[m] = add_rows(ours[m], theirs[m], set(functions))
+            for p, data in write.items():
+                if port not in (port / p).resolve().parents:
+                    raise RuntimeError("refused a path outside the port folder: " + p)
+                put(port / p, data)
+            print("Updating the progress bars ...", flush=True)
+            with ThreadPoolExecutor(len(MAPS)) as pool:
+                errors = "\n".join(e for e in pool.map(lambda v: progress(port, v), MAPS) if e)
+            if not errors:
+                break
+            # leave out the files that the port folder's own tools cannot count, and try again with the others
+            named = set(re.findall(r"\bfunc_\w+", errors))
+            bad = [p for p, ns in functions.items() if named & set(ns)]
+            if not bad or len(bad) == len(functions):
+                raise RuntimeError("the recount found a problem:\n" + errors[:1500])
+            back()
+            print("Not added, your version of the tools cannot count them yet: " + ", ".join(bad))
+            for p in bad:
+                del write[p], functions[p]
+        for v in MAPS:
+            new = bars(port, v)
+            if new[0] < old[v][0] or new[2] < old[v][2]:
+                raise RuntimeError("the %s total would go down (%d -> %d functions)" % (v.upper(), old[v][0], new[0]))
+    except BaseException as e:
+        back()
         sys.exit("\nStopped, and the port folder was put back as it was.\n%s" % (e or type(e).__name__))
     print()
-    for v in ("us", "pal"):
+    for v in MAPS:
         o, n = old[v], bars(port, v)
-        print("%-4s functions matched: %d of %d  ->  %d of %d   (code %.2f%% -> %.2f%%)" % (v.upper(), o[0], o[1], n[0], n[1], o[2], n[2]))
-    for v, files in unscored.items():
-        if files:
-            print("\n%s: your C files not counted yet, because they have not been built and compared (Workbench: build, then match map --write):" % v.upper())
-            for f in files:
-                print("    " + f)
-    print("\nDone. The Workbench's Progress tab shows the new bars.")
+        print("%-4s functions matched: %d of %d  ->  %d of %d   (code %.2f%% -> %.2f%%)" % (v.upper(), o[0], o[1], n[0], n[1], o[3], n[3]))
+    print("\nDone. The Progress tab shows the new bars. Build before playing: the added C is not compiled yet.")
 
 
 if __name__ == "__main__":

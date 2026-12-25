@@ -152,7 +152,7 @@ pub const TOOLS: &[Tool] = &[
     Tool {
         id: "openracfetch",
         name: "OpenRAC fetch",
-        help: "download the latest functions from OpenRAC/rac4-decomp, add the missing ones to the repo (your own files are kept) and update the US and PAL progress bars",
+        help: "download the newest OpenRAC/rac4-decomp, add only the functions your repo does not have, delete the download and update the US and PAL progress bars; no C file of yours is replaced or removed",
         opts: &[
             ToolOpt { id: "preview", label: "preview only", kind: OptKind::Flag("--preview"), help: "say what would change without changing the repo", default_on: false, default_value: "" },
         ],

@@ -49,7 +49,7 @@ without a model.
 WHAT IT INSTALLS THERE
   rac4-workbench          the program, its source code, and Python, Git and Java
   ratchet-deadlock-port   the decomp project, compilers, game files and progress
-  rac4-decomp-openrac     OpenRAC's repository, used by the OpenRAC fetch button
+  rac4-decomp-openrac     a copy of OpenRAC's repository, to read (the fetch button downloads its own)
   PS2Recomp-main          the recompiler the Recomp tab uses, as source code
   ghidra_12.1.2_PUBLIC    Ghidra, with its PS2 add-ons
   Start Ghidra.cmd        starts Ghidra with the Java that came with this

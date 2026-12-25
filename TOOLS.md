@@ -353,9 +353,11 @@ tooling, grouped by role:
   (SCUS-97465); writes `fn_bounds_us.tsv` and `stubs_us.txt` and reports any
   unmapped PAL-specific addresses.
 - **OpenRAC fetch** (`update-from-openrac.py`, in the Workbench folder) —
-  downloads OpenRAC/rac4-decomp, adds the functions the repo is missing,
-  updates outdated ones, keeps your own files, and rewrites the US and PAL
-  progress reports. Backups go to `build\openrac-backups` in the repo;
+  downloads the newest OpenRAC/rac4-decomp every time, compares it with the
+  repo and adds only the functions the repo does not have. It never replaces
+  or removes a C file, deletes the download when done, and rewrites the US and
+  PAL progress reports. If a total would go down, everything is put back.
+  Backups go to `build\openrac-backups` in the repo;
   `--preview` changes nothing.
 - **`decomp_agent_tool.py`** — the RAC4 decomp agent tool: discovers unmatched
   functions, decodes R5900 asm, drives the matching loop.
