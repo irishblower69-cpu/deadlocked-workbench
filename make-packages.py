@@ -111,24 +111,21 @@ def unstage(stage):
         shutil.rmtree(stage, onerror=writable)
 
 
-def scratch_naming_user(start, skip):
-    """Files in the port's build folder that name this PC's user folder: old logs and one-off scripts, not needed elsewhere."""
-    top, out = start / PORT / "build", []
-    away = {s.rpartition("/")[2] for s in skip}
-    for d, dirs, files in os.walk(top):
-        if Path(d) == top:
-            dirs[:] = [x for x in dirs if x not in away and not x.startswith("backup-")]
-        for f in files:
-            p = Path(d) / f
-            if p.stat().st_size < 2**24 and names_user(p.read_bytes()):
-                out.append(p.relative_to(start).as_posix())
-    return out
-
-
 def personal(package):
     """Files in the package that hold this PC's user folder."""
     with zipfile.ZipFile(package) as z:
         return [i.filename for i in z.infolist() if i.file_size < 2**24 and names_user(z.read(i))]
+
+
+def take_out(package, names, exe):
+    listed = package.with_suffix(".out.txt")
+    listed.write_text("\n".join(names), encoding="utf-8")
+    try:
+        r = subprocess.run([exe, "d", "-tzip", "-spd", "-scsUTF-8", "-bso0", "-bsp0", str(package), f"@{listed}"], capture_output=True, text=True)
+    finally:
+        listed.unlink()
+    if r.returncode or subprocess.run([exe, "t", "-bso0", "-bsp0", str(package)], capture_output=True).returncode:
+        raise RuntimeError(f"{package.name}: files could not be taken out\n{r.stderr[-800:]}")
 
 
 def seven_zip():
@@ -150,24 +147,25 @@ def make(number, out, exe):
         # 260,000 small files: start from the last package and read only what changed since; files that are gone leave it
         shutil.copyfile(out / f"{name}.zip", new)
         how = ["u", "-up0q0r2x2y2z1w2"]
-    drop = scratch_naming_user(start, skip) if number == 4 else []
-    if drop:
-        listed = out / f"{name}.skip.txt"
-        listed.write_text("\n".join(drop), encoding="utf-8")
-        skip = [*skip, f"@{listed}"]
     cmd = [exe, *how, "-tzip", f"-mx{level}", "-mmt=3", "-ssw", "-bso0", "-bsp0", str(new), *what,
-           *(f"-x{s}" if s[0] == "@" else f"-x!{s}" for s in skip), "-xr!__pycache__", "-xr!*.bak-*", *(["-xr!*.obj"] if number == 1 else [])]
+           *(f"-x!{s}" for s in skip), "-xr!__pycache__", "-xr!*.bak-*", *(["-xr!*.obj"] if number == 1 else [])]
     r = subprocess.run(cmd, cwd=start, capture_output=True, text=True)
-    (out / f"{name}.skip.txt").unlink(missing_ok=True)
     if r.returncode > 1 or not new.is_file():  # 1: a file went away while it was read
         raise RuntimeError(f"{name}: 7-Zip failed ({r.returncode})\n{r.stderr[-800:]}")
     if subprocess.run([exe, "t", "-bso0", "-bsp0", str(new)], capture_output=True).returncode:
         raise RuntimeError(f"{name}: the package does not read back well")
-    if number != 5 and (bad := personal(new)):
+    bad = personal(new) if number != 5 else []
+    said = r.stderr.strip()
+    if number == 4 and bad:
+        # old logs and one-off scripts in build/, not needed elsewhere: taken out of the package, never out of build/
+        take_out(new, bad, exe)
+        said = f"{len(bad)} files naming this PC's user folder left out. {said}".strip()
+        bad = personal(new)
+    if bad:
         raise RuntimeError(f"{name}: these files name this PC's user folder:\n" + "\n".join(bad[:20]))
     with open(new, "rb") as f:
         digest = hashlib.file_digest(f, "sha256").hexdigest()
-    return name, digest, r.stderr.strip()
+    return name, digest, said
 
 
 def main():
